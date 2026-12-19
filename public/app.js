@@ -1,0 +1,740 @@
+const $ = (id) => document.getElementById(id);
+const siteStates = new Map(); // website address -> result of the last test
+let statuses = [];
+let view = 'search'; // or "leads"
+let data = null; // last search response
+let leads = [];
+let shown = []; // businesses currently in the list
+let page = 1;
+let request = 0; // identifies the newest search or view change
+let viewNumber = 0;
+
+function el(tag, props = {}, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children.filter((c) => c != null && c !== false && c !== ''));
+  return node;
+}
+
+function button(text, onClick, props = {}) {
+  const node = el('button', { type: 'button', textContent: text, ...props });
+  node.addEventListener('click', onClick);
+  return node;
+}
+
+const link = (href, text) => el('a', { href, textContent: text, target: '_blank', rel: 'noopener noreferrer' });
+
+async function api(path, body) {
+  let response;
+  try {
+    response = await fetch(path, body && { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  } catch {
+    throw new Error('Cannot reach Business Finder. Check that it is still running.');
+  }
+  const result = await response.json();
+  if (!response.ok) throw new Error(result.error);
+  return result;
+}
+
+const number = (n) => n.toLocaleString('en');
+const host = (url) => {
+  try {
+    return new URL(url).hostname.replace(/^www\./, '');
+  } catch {
+    return url;
+  }
+};
+const googleUrl = (b) => 'https://www.google.com/search?' + new URLSearchParams({ q: [b.name, b.city].filter(Boolean).join(' ') });
+
+function showMessage(text, isError = false, ...extra) {
+  $('message').replaceChildren(text, ...extra);
+  $('message').classList.toggle('error', isError);
+}
+
+/* ---------- Map ---------- */
+
+const map = L.map('map', { zoomControl: true }).setView([20, 10], 2);
+L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  maxZoom: 19,
+  attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+}).addTo(map);
+const layer = L.layerGroup().addTo(map);
+const markers = new Map();
+new ResizeObserver(() => map.invalidateSize()).observe($('map'));
+
+const pinIcon = (text, kind = '', size = 26) => L.divIcon({ className: `marker ${kind}`, html: String(text), iconSize: [size, size] });
+
+function drawMap() {
+  layer.clearLayers();
+  markers.clear();
+  shown.forEach((business, i) => {
+    const marker = L.marker([business.lat, business.lon], { icon: pinIcon(i + 1), title: business.name, alt: business.name });
+    marker.on('click', () => select(business, { scroll: true }));
+    markers.set(business.id, marker.addTo(layer));
+  });
+  const points = shown.map((b) => [b.lat, b.lon]);
+  if (view === 'search' && data) {
+    const center = [data.center.lat, data.center.lon];
+    L.marker(center, { icon: pinIcon('', 'center', 14), title: data.location, alt: data.location, zIndexOffset: -100 }).bindTooltip(data.location).addTo(layer);
+    if (data.radiusKm) {
+      const circle = L.circle(center, { radius: data.radiusKm * 1000, color: '#0d6a58', weight: 1.5, fillOpacity: 0.04, interactive: false }).addTo(layer);
+      points.push(circle.getBounds().getNorthEast(), circle.getBounds().getSouthWest());
+    } else points.push(center);
+  }
+  if (points.length) map.fitBounds(points, { padding: [30, 30], maxZoom: 16, animate: false });
+}
+
+function select(business, { scroll = false } = {}) {
+  document.querySelector('#rows .selected')?.classList.remove('selected');
+  const row = rowOf(business.id);
+  row?.classList.add('selected');
+  if (scroll) row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  shown.forEach((b, i) => {
+    const marker = markers.get(b.id);
+    marker?.setIcon(pinIcon(i + 1, b.id === business.id ? 'selected' : ''));
+    marker?.setZIndexOffset(b.id === business.id ? 1000 : 0);
+  });
+  if ($('viewer').hidden) map.panInside([business.lat, business.lon], { padding: [60, 60] });
+}
+
+/* ---------- Search ---------- */
+
+const FIELDS = ['q', 'where', 'radius', 'website', 'category', 'sort'];
+
+function currentParams() {
+  const params = new URLSearchParams();
+  for (const id of FIELDS) {
+    const value = $(id).value.trim();
+    if (value) params.set(id, value);
+  }
+  if ($('phone').checked) params.set('phone', '1');
+  return params;
+}
+
+function showLoading() {
+  $('start').hidden = true;
+  $('heading').hidden = true;
+  $('pager').hidden = true;
+  $('rows').replaceChildren(...Array.from({ length: 6 }, () => el('li', { className: 'loading' }, el('span'), el('div', {}, el('div', { className: 'bar' }), el('div', { className: 'bar' })))));
+}
+
+async function search({ toPage = 1, updateAddress = true } = {}) {
+  const mine = ++request;
+  setView('search');
+  const params = currentParams();
+  if (toPage > 1) params.set('page', toPage);
+  $('search-button').disabled = true;
+  showLoading();
+  showMessage('Searching…');
+  const started = Date.now();
+  const timer = setInterval(() => {
+    const seconds = Math.round((Date.now() - started) / 1000);
+    if (mine === request && seconds >= 3) showMessage(`Downloading business data for this area (${seconds} s). This can take up to a minute for a large city and happens once per area.`);
+  }, 1000);
+  try {
+    const result = await api('/api/search?' + params);
+    if (mine !== request) return;
+    data = result;
+    page = result.page;
+    if (updateAddress) history.pushState(null, '', '?' + params);
+    renderSearch();
+  } catch (error) {
+    if (mine !== request) return;
+    data = null;
+    renderList([]);
+    $('toolbar').hidden = true;
+    showMessage(error.message, true);
+  } finally {
+    clearInterval(timer);
+    if (mine === request) $('search-button').disabled = false;
+  }
+}
+
+function renderSearch() {
+  const notes = [];
+  if (data.correctedTo) notes.push(`Nothing matched “${$('q').value.trim()}”, so these are results for “${data.correctedTo}”.`);
+  if (data.limited) notes.push(`This place is large, so only the ${data.radiusKm} km around its centre is searched.`);
+  if (data.total && !data.filtered) notes.push('No businesses match these filters.');
+  const wider = [2, 5, 10, 25].find((km) => data.radiusKm && km > data.radiusKm);
+  const widen = data.total < 5 && wider && button(`Search within ${wider} km`, () => {
+    $('radius').value = String(wider);
+    search();
+  });
+  if (widen) notes.push(data.total ? 'Only a few businesses are this close.' : 'Nothing matched this close.');
+  else if (!data.total) notes.push('Try a broader term or a larger area.');
+  showMessage(notes.join(' '), false, ...(widen ? [widen] : []));
+
+  $('toolbar').hidden = !data.total;
+  $('heading').hidden = false;
+  const count = data.filtered === data.total ? number(data.total) : `${number(data.filtered)} of ${number(data.total)}`;
+  $('heading').querySelector('h2').textContent = `${count} ${data.total === 1 ? 'result' : 'results'} ${data.radiusKm ? `within ${data.radiusKm} km of` : 'in'} ${data.location}`;
+  renderCounts();
+
+  const selected = $('category').value;
+  const options = data.categories.map((c) => [c.value, `${c.label} (${c.count})`]);
+  if (selected && !options.some(([value]) => value === selected)) options.push([selected, `${selected.replace(/_/g, ' ')} (0)`]);
+  $('category').replaceChildren(...[['', 'All categories'], ...options].map(([value, textContent]) => el('option', { value, textContent })));
+  $('category').value = selected;
+  markActiveFilters();
+
+  $('pager').hidden = data.pages <= 1;
+  $('page-label').textContent = `Page ${page} of ${number(data.pages)}`;
+  $('previous').disabled = page <= 1;
+  $('next').disabled = page >= data.pages;
+  renderList(data.items);
+  findMissingWebsites();
+}
+
+function renderCounts() {
+  $('google-off').hidden = !(googleOff && view === 'search' && data.unknownWebsite);
+  $('heading').querySelector('p').textContent = data.total
+    ? [`${number(data.withPhone)} with a phone number`, `${number(data.withWebsite)} with a website`, data.possibleWebsite && `${number(data.possibleWebsite)} to confirm`, data.unknownWebsite && `${number(data.unknownWebsite)} website not found yet`, data.noWebsite && `${number(data.noWebsite)} confirmed without one`].filter(Boolean).join(' · ') : '';
+}
+
+function markActiveFilters() {
+  for (const id of ['website', 'category', 'lead-filter']) $(id).classList.toggle('active', Boolean($(id).value));
+}
+
+/* ---------- Leads ---------- */
+
+function setView(next) {
+  view = next;
+  $('tab-search').toggleAttribute('aria-current', next === 'search');
+  $('tab-leads').toggleAttribute('aria-current', next === 'leads');
+  $('search-filters').hidden = next === 'leads';
+  $('lead-filter').hidden = next !== 'leads';
+  $('find-all').hidden = next === 'leads';
+}
+
+async function openLeads({ updateAddress = true } = {}) {
+  const mine = ++request;
+  closeViewer();
+  setView('leads');
+  $('search-button').disabled = false;
+  if (updateAddress) history.pushState(null, '', '?view=leads');
+  showLoading();
+  showMessage('');
+  try {
+    const result = await api('/api/leads');
+    if (mine !== request) return;
+    leads = result;
+    renderLeads();
+  } catch (error) {
+    if (mine !== request) return;
+    renderList([]);
+    showMessage(error.message, true);
+  }
+}
+
+function renderLeads() {
+  $('google-off').hidden = true;
+  const filter = $('lead-filter').value;
+  const list = leads.filter((b) => !filter || b.lead.status === filter);
+  $('toolbar').hidden = !leads.length;
+  $('heading').hidden = false;
+  $('pager').hidden = true;
+  $('heading').querySelector('h2').textContent = filter ? `${number(list.length)} of ${number(leads.length)} leads` : `${number(leads.length)} ${leads.length === 1 ? 'lead' : 'leads'}`;
+  $('heading').querySelector('p').textContent = leads.length ? 'Most recently changed first' : 'Set a status or write a note on any search result to save it here.';
+  markActiveFilters();
+  renderList(list);
+}
+
+/* ---------- List ---------- */
+
+const rowOf = (id) => document.querySelector(`#rows > li[data-id="${CSS.escape(id)}"]`);
+
+function renderList(items) {
+  shown = items;
+  $('start').hidden = true;
+  $('rows').replaceChildren(...items.map(renderRow));
+  $('check-sites').disabled = !items.some((b) => b.website);
+  for (const id of ['export-xlsx', 'export-csv']) $(id).disabled = !items.length;
+  drawMap();
+}
+
+function renderRow(business, index) {
+  const pin = button(index + 1, () => {
+    closeViewer();
+    select(business);
+    map.setView([business.lat, business.lon], Math.max(map.getZoom(), 16));
+  }, { className: 'pin', title: 'Show on map' });
+  const details = [business.category, business.address].filter(Boolean).join(' · ');
+  const row = el('li', {}, pin, el('div', {},
+    el('div', { className: 'top' },
+      el('span', { className: 'name', textContent: business.name }),
+      business.temporarilyClosed && el('span', { className: 'tag warn', textContent: 'Temporarily closed' }),
+      business.confidence === 'Low' && el('span', { className: 'tag warn', textContent: 'Unreliable listing', title: 'The data source is not confident this listing is correct or current' }),
+      view === 'search' && el('span', { className: 'distance', textContent: `${business.distance.toFixed(1)} km` })),
+    el('div', { className: 'sub' }, details, details ? ' · ' : '', link(business.mapUrl, 'Google Maps')),
+    el('div', { className: 'columns' }, contactCell(business), websiteCell(business), leadCell(business))));
+  row.dataset.id = business.id;
+  row.addEventListener('mouseenter', () => markers.get(business.id)?.setZIndexOffset(900));
+  return row;
+}
+
+function contactCell(business) {
+  const cell = el('div');
+  const [first, ...others] = business.phones;
+  if (first) {
+    cell.append(
+      el('div', { className: 'value', textContent: first.text }),
+      el('div', { className: 'small' },
+        el('a', { className: 'call', href: `tel:${first.dial}`, textContent: 'Call' }),
+        copyButton(first.text),
+        button(others.length ? `${business.phones.length} numbers` : 'QR', () => openCallDialog(business), { title: 'Scan a code to call from your phone' })),
+    );
+  } else cell.append(el('div', { className: 'none', textContent: 'No phone number' }));
+  if (business.emails[0]) {
+    cell.append(el('a', { className: 'email', href: `mailto:${encodeURIComponent(business.emails[0]).replace('%40', '@')}`, textContent: business.emails[0], title: business.emails[0] }));
+  }
+  return cell;
+}
+
+const SOURCES = {
+  verified: ['Found and verified', 'Not in the public listing. The page shows this business’s own contact details.'],
+  linked: ['From another listing', 'Another listing with the same phone number and a matching name has this website.'],
+  google: ['Google Maps', 'Google lists this website. Choose Save to keep it.'],
+};
+
+function websiteCell(business) {
+  const cell = el('div', { className: 'website' });
+  if (business.website) {
+    const state = el('div', { className: 'state' });
+    state.dataset.site = business.website;
+    showSiteState(state);
+    cell.append(
+      el('div', { className: 'value', textContent: host(business.website) }),
+      !SOURCES[business.websiteSource] ? '' : el('span', { className: 'tag', textContent: SOURCES[business.websiteSource][0], title: SOURCES[business.websiteSource][1] }),
+      el('div', { className: 'small' }, button('View website', () => openWebsite(business, business.website)), business.websiteSource === 'google' ? button('Save', () => saveWebsite(business, business.website), { title: 'Confirm this address to keep it and include it in exports' }) : button('Edit', () => openSiteDialog(business))),
+      state,
+    );
+  } else if (business.possibleWebsite) {
+    cell.append(
+      el('div', { className: 'value', textContent: host(business.possibleWebsite) }),
+      el('span', { className: 'tag warn', textContent: 'Is this theirs?', title: 'The address fits this business, but the page does not show its contact details' }),
+      el('div', { className: 'small' },
+        button('View', () => openWebsite(business, business.possibleWebsite)),
+        button('Yes', () => saveWebsite(business, business.possibleWebsite)),
+        button('No', () => openSiteDialog(business, ''), { title: 'Enter the right website, or save it empty if there is none' })),
+    );
+  } else if (business.checkWebsite && view === 'search') {
+    cell.append(el('div', { className: 'none', textContent: 'Looking for a website…' }));
+  } else {
+    const confirmed = business.websiteStatus === 'no';
+    const google = link(googleUrl(business), 'Check Google');
+    google.className = 'button';
+    cell.append(
+      el('div', { className: 'none', textContent: confirmed ? 'No website (confirmed)' : 'Website not found yet' }),
+      el('div', { className: 'small' }, !confirmed && google, button(confirmed ? 'Change' : 'Set', () => openSiteDialog(business), { title: 'Enter the website, or confirm that there is none' })),
+    );
+  }
+  const profiles = business.profiles.slice(0, 3).flatMap((url, i) => [i ? ', ' : '', link(url, host(url).replace(/\.com$/, ''))]);
+  if (profiles.length) cell.append(el('div', { className: 'sub' }, ...profiles));
+  return cell;
+}
+
+function updateBusiness(business, changes) {
+  Object.assign(business, changes);
+  rowOf(business.id)?.querySelector('.website').replaceWith(websiteCell(business));
+  $('check-sites').disabled = !shown.some((b) => b.website);
+}
+
+function leadCell(business) {
+  const status = el('select', {}, ...statuses.map((s) => el('option', { value: s, textContent: s || 'Set status' })));
+  status.setAttribute('aria-label', `Lead status for ${business.name}`);
+  status.value = business.lead.status;
+  status.classList.toggle('set', Boolean(status.value));
+  const note = el('input', { type: 'text', maxLength: 1000, placeholder: 'Note', value: business.lead.note });
+  note.setAttribute('aria-label', `Note for ${business.name}`);
+  const save = async () => {
+    const lead = { status: status.value, note: note.value };
+    try {
+      const result = await api('/api/lead', { id: business.id, ...lead });
+      business.lead = lead;
+      status.classList.toggle('set', Boolean(lead.status));
+      $('lead-count').textContent = number(result.leads);
+      if ($('message').classList.contains('error')) showMessage('');
+    } catch (error) {
+      showMessage(`Could not save ${business.name}: ${error.message}`, true);
+    }
+  };
+  status.addEventListener('change', save);
+  note.addEventListener('change', save);
+  return el('div', { className: 'lead' }, status, note);
+}
+
+function copyButton(text) {
+  const node = button('Copy', async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      node.textContent = 'Copied';
+    } catch {
+      node.textContent = 'Copy failed';
+    }
+    setTimeout(() => { node.textContent = 'Copy'; }, 1500);
+  });
+  return node;
+}
+
+/* ---------- Calling ---------- */
+
+function openCallDialog(business) {
+  const dialog = $('call-dialog');
+  dialog.querySelector('h2').textContent = business.name;
+  $('call-numbers').replaceChildren(...business.phones.map((phone) => el('div', { className: 'call-number' },
+    el('div', { className: 'value', textContent: phone.text }),
+    el('div', { className: 'small' }, el('a', { className: 'call', href: `tel:${phone.dial}`, textContent: 'Call' }), copyButton(phone.text)),
+    el('img', { src: `/api/qr?tel=${encodeURIComponent(phone.dial)}`, alt: `QR code for ${phone.text}` }),
+    el('p', { className: 'sub', textContent: 'Scan with your phone camera to call' }))));
+  dialog.showModal();
+}
+
+/* ---------- Finding and correcting websites ---------- */
+
+// Runs `work` on every item, a few at a time.
+async function pool(items, size, work) {
+  const queue = [...items];
+  await Promise.all(Array.from({ length: size }, async () => {
+    while (queue.length) await work(queue.shift());
+  }));
+}
+
+async function findMissingWebsites() {
+  const mine = request;
+  let failures = 0;
+  await pool(shown.filter((b) => b.checkWebsite), 5, async (business) => {
+    if (mine !== request) return;
+    try {
+      const found = await api('/api/website/find', { id: business.id });
+      if (mine !== request) return;
+      countChange(business.websiteStatus, found.websiteStatus);
+      updateBusiness(business, pickWebsite(found));
+      showGoogle(found);
+    } catch {
+      failures++;
+      updateBusiness(business, { checkWebsite: false });
+    }
+  });
+  if (failures && mine === request) showMessage(`The website check failed for ${failures} of these businesses. Search again to retry.`, true);
+}
+
+const pickWebsite = ({ website, websiteSource, possibleWebsite, websiteStatus, checkWebsite }) => ({ website, websiteSource, possibleWebsite, websiteStatus, checkWebsite });
+
+// Keeps the counts in the heading right when a business changes state.
+function countChange(from, to) {
+  if (view !== 'search' || !data || from === to) return;
+  const field = { yes: 'withWebsite', possible: 'possibleWebsite', unknown: 'unknownWebsite', no: 'noWebsite' };
+  data[field[from]]--;
+  data[field[to]]++;
+  renderCounts();
+}
+
+let googleOff = false;
+function showGoogle(result) {
+  if (result.google) $('google').textContent = result.google;
+  googleOff = result.google ? result.google === 'off' : googleOff;
+}
+
+// Goes through every page of the current search. Press again to stop; what was found is kept.
+const MAX_FIND_ALL = 1000;
+let findingAll = false;
+async function findAllWebsites() {
+  if (findingAll) {
+    findingAll = false;
+    return;
+  }
+  findingAll = true;
+  const control = $('find-all');
+  const mine = request;
+  const params = new URLSearchParams(location.search);
+  // Finding a website changes which results match this filter, so collect without it.
+  params.delete('website');
+  const due = [];
+  let failures = 0;
+  let done = 0;
+  try {
+    control.textContent = 'Stop';
+    for (let p = 1, pages = 1; p <= pages && due.length < MAX_FIND_ALL && findingAll; p++) {
+      params.set('page', p);
+      const result = await api('/api/search?' + params);
+      pages = result.pages;
+      due.push(...result.items.filter((b) => b.checkWebsite));
+    }
+    await pool(due.slice(0, MAX_FIND_ALL), 6, async (business) => {
+      if (!findingAll || mine !== request) return;
+      const result = await api('/api/website/find', { id: business.id }).catch(() => null);
+      if (!result || result.googleFailed) failures++;
+      if (result) showGoogle(result);
+      control.textContent = `Stop (${++done} of ${Math.min(due.length, MAX_FIND_ALL)})`;
+    });
+  } catch (error) {
+    showMessage(error.message, true);
+  }
+  findingAll = false;
+  control.textContent = 'Find all websites';
+  if (mine !== request) return;
+  await search({ toPage: page, updateAddress: false });
+  if (failures) showMessage(`${failures} checks failed, so those stay unknown. The Google status is shown at the bottom of the list.`, true);
+}
+$('find-all').addEventListener('click', findAllWebsites);
+
+async function saveWebsite(business, url) {
+  try {
+    const result = await api('/api/website/set', { id: business.id, url });
+    countChange(business.websiteStatus, result.websiteStatus);
+    updateBusiness(business, pickWebsite(result));
+  } catch (error) {
+    showMessage(error.message, true);
+  }
+}
+
+let editing = null;
+function openSiteDialog(business, value = business.website) {
+  editing = business;
+  $('site-form').querySelector('h2').textContent = business.name;
+  $('site-url').value = value;
+  $('site-google').href = googleUrl(business);
+  $('site-error').textContent = '';
+  $('site-dialog').showModal();
+}
+$('site-cancel').addEventListener('click', () => $('site-dialog').close());
+$('site-form').addEventListener('submit', async (event) => {
+  event.preventDefault();
+  try {
+    const result = await api('/api/website/set', { id: editing.id, url: $('site-url').value });
+    countChange(editing.websiteStatus, result.websiteStatus);
+    updateBusiness(editing, pickWebsite(result));
+    $('site-dialog').close();
+  } catch (error) {
+    $('site-error').textContent = error.message;
+  }
+});
+
+/* ---------- Testing and viewing websites ---------- */
+
+async function checkSite(url) {
+  if (!siteStates.has(url)) siteStates.set(url, await api('/api/website/check?' + new URLSearchParams({ url })));
+  return siteStates.get(url);
+}
+
+function showSiteState(node) {
+  const result = siteStates.get(node.dataset.site);
+  if (!result) return;
+  node.className = `state ${result.state}`;
+  node.textContent = result.message;
+}
+
+async function checkAllSites() {
+  const nodes = [...document.querySelectorAll('[data-site]')];
+  const control = $('check-sites');
+  let done = 0;
+  control.disabled = true;
+  await pool(nodes, 6, async (node) => {
+    if (!siteStates.has(node.dataset.site)) node.textContent = 'Testing…';
+    try {
+      await checkSite(node.dataset.site);
+      showSiteState(node);
+    } catch {
+      node.textContent = 'Could not be tested';
+    }
+    control.textContent = `Tested ${++done} of ${nodes.length}`;
+  });
+  control.textContent = 'Test websites';
+  control.disabled = !shown.some((b) => b.website);
+}
+
+async function openWebsite(business, url) {
+  const mine = ++viewNumber;
+  $('viewer').hidden = false;
+  select(business);
+  $('viewer-title').querySelector('strong').textContent = business.name;
+  $('viewer-title').querySelector('span').textContent = url;
+  $('viewer-open').href = url;
+  $('viewer-note').textContent = 'Loading website…';
+  $('viewer-frame').replaceChildren();
+
+  let result;
+  try {
+    result = await checkSite(url);
+  } catch (error) {
+    if (mine === viewNumber) $('viewer-note').textContent = error.message;
+    return;
+  }
+  if (mine !== viewNumber) return;
+  document.querySelectorAll('[data-site]').forEach(showSiteState);
+  if (result.state === 'down') {
+    $('viewer-note').textContent = `${result.message}. You can still try opening it in a new tab.`;
+    return;
+  }
+
+  const frame = el('iframe', { title: `Website of ${business.name}`, referrerPolicy: 'no-referrer' });
+  if (result.embed) {
+    // The sandbox stops the site from replacing this page; it keeps its own, separate origin.
+    frame.sandbox = 'allow-scripts allow-same-origin allow-forms allow-popups allow-popups-to-escape-sandbox';
+    frame.src = result.url;
+    $('viewer-note').textContent = '';
+  } else {
+    frame.sandbox = 'allow-scripts allow-popups allow-popups-to-escape-sandbox';
+    frame.src = '/api/website/preview?' + new URLSearchParams({ url: result.url });
+    frame.dataset.preview = result.url;
+    $('viewer-note').textContent = 'This site does not allow embedding, so this is a preview copy. Some parts may not work; open it in a new tab for the full site.';
+  }
+  $('viewer-frame').replaceChildren(frame);
+}
+
+// A preview copy that stays empty is loaded again without its scripts, which often shows the plain content.
+window.addEventListener('message', (event) => {
+  const frame = $('viewer-frame').querySelector('iframe[data-preview]');
+  if (!frame || event.source !== frame.contentWindow || event.data !== 'business-finder:blank') return;
+  const url = frame.dataset.preview;
+  frame.removeAttribute('data-preview');
+  frame.src = '/api/website/preview?' + new URLSearchParams({ url, scripts: '0' });
+  $('viewer-note').textContent = 'This site does not allow embedding, so this is a simplified preview copy without scripts. Open it in a new tab for the full site.';
+});
+
+function closeViewer() {
+  viewNumber++;
+  $('viewer').hidden = true;
+  $('viewer-frame').replaceChildren();
+}
+
+/* ---------- Export ---------- */
+
+async function exportFile(format, control) {
+  const label = control.textContent;
+  control.disabled = true;
+  control.textContent = 'Exporting…';
+  try {
+    // Use the search that is on screen, not text typed since.
+    const params = new URLSearchParams(location.search);
+    params.delete('page');
+    params.set('format', format);
+    const response = await fetch((view === 'leads' ? '/api/leads/export?' : '/api/export?') + params);
+    if (!response.ok) throw new Error((await response.json()).error);
+    const name = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition'))[1];
+    const anchor = el('a', { href: URL.createObjectURL(await response.blob()), download: name });
+    anchor.click();
+    setTimeout(() => URL.revokeObjectURL(anchor.href), 10000);
+  } catch (error) {
+    showMessage(`Export failed: ${error.message}`, true);
+  } finally {
+    control.textContent = label;
+    control.disabled = false;
+  }
+}
+
+/* ---------- Location suggestions ---------- */
+
+let suggestTimer;
+$('where').addEventListener('input', (event) => {
+  clearTimeout(suggestTimer);
+  if (event.inputType === 'insertReplacementText' || !event.inputType) return; // a suggestion was picked
+  const text = $('where').value.trim();
+  if (text.length < 3) return;
+  suggestTimer = setTimeout(async () => {
+    const places = await api('/api/suggest?' + new URLSearchParams({ q: text })).catch(() => []);
+    if ($('where').value.trim() === text) $('places').replaceChildren(...places.map((value) => el('option', { value })));
+  }, 350);
+});
+
+/* ---------- Events ---------- */
+
+function newSearch() {
+  // A new search starts without the old category, which may not exist in the new results.
+  $('category').value = '';
+  closeViewer();
+  search();
+}
+$('search-form').addEventListener('submit', (event) => {
+  event.preventDefault();
+  newSearch();
+});
+
+// Filters and paging apply to the search on screen, so restore its terms if they were edited since.
+function keepSearchTerms() {
+  const params = new URLSearchParams(location.search);
+  for (const id of ['q', 'where', 'radius']) $(id).value = params.get(id) || '';
+}
+for (const id of ['website', 'category', 'sort', 'phone']) {
+  $(id).addEventListener('change', () => {
+    keepSearchTerms();
+    search();
+  });
+}
+const goTo = (target) => {
+  keepSearchTerms();
+  search({ toPage: target }).then(() => document.querySelector('main').scrollTo(0, 0));
+};
+$('previous').addEventListener('click', () => goTo(page - 1));
+$('next').addEventListener('click', () => goTo(page + 1));
+$('lead-filter').addEventListener('change', renderLeads);
+$('check-sites').addEventListener('click', checkAllSites);
+$('export-xlsx').addEventListener('click', (event) => exportFile('xlsx', event.currentTarget));
+$('export-csv').addEventListener('click', (event) => exportFile('csv', event.currentTarget));
+$('viewer-close').addEventListener('click', closeViewer);
+$('tab-leads').addEventListener('click', () => openLeads());
+$('tab-search').addEventListener('click', () => {
+  if (view === 'search') return;
+  if ($('q').value.trim() && $('where').value.trim()) search();
+  else {
+    history.pushState(null, '', '/');
+    restore();
+  }
+});
+
+async function showStart() {
+  request++;
+  data = null;
+  setView('search');
+  $('toolbar').hidden = true;
+  $('heading').hidden = true;
+  $('pager').hidden = true;
+  $('search-button').disabled = false;
+  showMessage('');
+  renderList([]);
+  map.setView([20, 10], 2);
+  $('start').hidden = false;
+  const home = await loadHome();
+  $('recent').replaceChildren(...(home.recent.length ? [el('h3', { textContent: 'Recent searches' })] : []), ...home.recent.map((r) => {
+    const row = button('', () => {
+      $('q').value = r.q;
+      $('where').value = r.where;
+      $('radius').value = r.radius || '';
+      newSearch();
+    });
+    row.append(el('div', {}, el('strong', { textContent: r.q }), ` in ${r.where}${r.radius ? `, within ${r.radius} km` : ''}`), el('span', { textContent: `${number(r.total)} ${r.total === 1 ? 'result' : 'results'}` }));
+    return row;
+  }));
+  $('q').focus();
+}
+
+async function loadHome() {
+  const home = await api('/api/home');
+  statuses = home.statuses;
+  $('storage').textContent = home.storage;
+  showGoogle(home);
+  $('lead-count').textContent = number(home.leads);
+  return home;
+}
+
+// The address bar holds the search, so results can be bookmarked and Back works.
+async function restore() {
+  closeViewer();
+  const params = new URLSearchParams(location.search);
+  if (params.get('view') === 'leads') return openLeads({ updateAddress: false });
+  for (const id of FIELDS) if (id !== 'category') $(id).value = params.get(id) || '';
+  const category = params.get('category') || '';
+  $('category').replaceChildren(el('option', { value: '', textContent: 'All categories' }), ...(category ? [el('option', { value: category, textContent: category })] : []));
+  $('category').value = category;
+  $('phone').checked = params.get('phone') === '1';
+  if ($('q').value && $('where').value) return search({ toPage: Number(params.get('page')) || 1, updateAddress: false });
+  return showStart();
+}
+window.addEventListener('popstate', restore);
+
+try {
+  await loadHome();
+  $('lead-filter').replaceChildren(el('option', { value: '', textContent: 'All leads' }), ...statuses.filter(Boolean).map((s) => el('option', { value: s, textContent: s })));
+  await restore();
+} catch (error) {
+  showMessage(error.message, true);
+}

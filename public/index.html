@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Business Finder</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%23123c34'/%3E%3Cpath d='M16 6a8 8 0 0 0-8 8c0 6 8 12 8 12s8-6 8-12a8 8 0 0 0-8-8zm0 11a3 3 0 1 1 0-6 3 3 0 0 1 0 6z' fill='%23fff'/%3E%3C/svg%3E">
+  <link rel="stylesheet" href="/leaflet.css">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header>
+    <h1>Business Finder</h1>
+    <form id="search-form" autocomplete="off">
+      <label class="field grow"><span>What</span>
+        <input id="q" name="q" type="text" maxlength="100" placeholder="Gym, restaurant, or a business name" required>
+      </label>
+      <label class="field grow"><span>Where</span>
+        <input id="where" name="where" type="text" maxlength="200" placeholder="Area, building or city" list="places" required>
+        <datalist id="places"></datalist>
+      </label>
+      <label class="field"><span>Within</span>
+        <select id="radius" name="radius">
+          <option value="">Whole place</option>
+          <option value="1">1 km</option>
+          <option value="2">2 km</option>
+          <option value="5">5 km</option>
+          <option value="10">10 km</option>
+          <option value="25">25 km</option>
+        </select>
+      </label>
+      <button type="submit" id="search-button">Search</button>
+    </form>
+    <nav aria-label="Main">
+      <button type="button" id="tab-search" aria-current="page">Results</button>
+      <button type="button" id="tab-leads">Leads <span id="lead-count">0</span></button>
+    </nav>
+  </header>
+
+  <div id="layout">
+    <main>
+      <div id="toolbar" hidden>
+        <div id="search-filters">
+          <select id="website" aria-label="Website">
+            <option value="">Any website status</option>
+            <option value="yes">Has a website</option>
+            <option value="possible">Website to confirm</option>
+            <option value="unknown">Website not found yet</option>
+            <option value="no">Confirmed no website</option>
+          </select>
+          <select id="category" aria-label="Category"></select>
+          <select id="sort" aria-label="Sort by">
+            <option value="">Best match</option>
+            <option value="distance">Nearest first</option>
+            <option value="name">Name A–Z</option>
+            <option value="confidence">Most reliable data</option>
+          </select>
+          <label class="check"><input id="phone" type="checkbox"> Has phone</label>
+        </div>
+        <select id="lead-filter" aria-label="Lead status" hidden></select>
+        <div class="actions">
+          <button type="button" id="find-all" title="Look for websites for every result of this search, not only this page">Find all websites</button>
+          <button type="button" id="check-sites" title="Visit each website in this list and report whether it works">Test websites</button>
+          <button type="button" id="export-xlsx">Excel</button>
+          <button type="button" id="export-csv">CSV</button>
+        </div>
+      </div>
+
+      <div id="heading" hidden>
+        <h2></h2>
+        <p></p>
+        <p id="google-off" hidden><strong>Not found yet</strong> does not mean a business has no website: the free data is incomplete and the Google check is not connected. Use “Check Google” before you rely on it.</p>
+      </div>
+      <div id="message" role="status" aria-live="polite"></div>
+      <div id="start" hidden>
+        <h2>Find businesses in any city or neighbourhood</h2>
+        <p>Search by type, such as “dentist”, or by name. Save the ones you want to contact as leads.</p>
+        <div id="recent"></div>
+      </div>
+
+      <ol id="rows"></ol>
+
+      <nav id="pager" aria-label="Pages" hidden>
+        <button type="button" id="previous">Previous</button>
+        <span id="page-label"></span>
+        <button type="button" id="next">Next</button>
+      </nav>
+
+      <footer>
+        Business data: <a href="https://overturemaps.org" target="_blank" rel="noopener">Overture Maps Foundation</a>.
+        Locations: © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap contributors</a>.
+        Saved in: <span id="storage"></span>.
+        Google website check: <span id="google"></span>.
+      </footer>
+    </main>
+
+    <aside>
+      <div id="map" aria-label="Map of results"></div>
+      <section id="viewer" hidden aria-label="Website viewer">
+        <div id="viewer-bar">
+          <div id="viewer-title"><strong></strong><span></span></div>
+          <a id="viewer-open" target="_blank" rel="noopener noreferrer">Open in new tab</a>
+          <button type="button" id="viewer-close">Back to map</button>
+        </div>
+        <p id="viewer-note" role="status"></p>
+        <div id="viewer-frame"></div>
+      </section>
+    </aside>
+  </div>
+
+  <dialog id="call-dialog">
+    <h2></h2>
+    <div id="call-numbers"></div>
+    <form method="dialog"><button>Close</button></form>
+  </dialog>
+
+  <dialog id="site-dialog">
+    <form method="dialog" id="site-form">
+      <h2></h2>
+      <label>Website address
+        <input id="site-url" type="text" maxlength="500" placeholder="example.com" autocomplete="off">
+      </label>
+      <p class="sub">Leave it empty if the business has no website. <a id="site-google" target="_blank" rel="noopener noreferrer">Look it up on Google</a></p>
+      <p id="site-error" class="error" role="alert"></p>
+      <div class="dialog-actions">
+        <button type="button" id="site-cancel">Cancel</button>
+        <button type="submit" class="primary">Save</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/leaflet.js"></script>
+  <script src="/app.js" type="module"></script>
+</body>
+</html>

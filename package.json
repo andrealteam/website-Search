@@ -1,0 +1,23 @@
+{
+  "name": "business-finder",
+  "version": "1.0.0",
+  "description": "Search businesses by type or name and location, using free open data.",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@duckdb/node-api": "^2.0.1-r.1",
+    "@fontsource-variable/public-sans": "^5.3.1",
+    "leaflet": "^1.9.4",
+    "libphonenumber-js": "^1.13.19",
+    "mongodb": "^7.10.1",
+    "qrcode-generator": "^2.0.4",
+    "write-excel-file": "^4.1.18"
+  }
+}
