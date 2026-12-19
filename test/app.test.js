@@ -41,7 +41,7 @@ const BUSINESSES = [
 ];
 
 before(async () => {
-  app = await createApp({ dataDir, locate: async () => place, find: async (b) => finderResult(b), googleKey: 'test', googleLimit: 3, googleRequest: async (...a) => googleReply(...a) });
+  app = await createApp({ dataDir, locate: async () => place, nameOf: async (lat) => { if (lat < 0) throw new Error('down'); return 'Astra Tower, New Town, 700161, India'; }, find: async (b) => finderResult(b), googleKey: 'test', googleLimit: 3, googleRequest: async (...a) => googleReply(...a) });
   const { places } = app;
   const text = (v) => (v == null ? 'NULL' : `'${v.replace(/'/g, "''")}'`);
   const texts = (v) => (v ? `[${v.map(text).join(',')}]::VARCHAR[]` : 'NULL::VARCHAR[]');
@@ -359,4 +359,18 @@ test('a chain website is only suggested, unless it shows the branch contact deta
   assert.equal(judge(page, branch, false, option.brand), 'possible');
   assert.equal(judge(page.replace('Kolkata', 'Pune'), branch, false, option.brand), null);
   assert.equal(judge(page + '91470 16485', branch, false, option.brand), 'verified');
+});
+
+test('searches around a position without looking up the place name', async () => {
+  const here = await (await post('/api/here', { lat: 13.010412, lon: 77.600391 })).json();
+  assert.deepEqual(here, { label: 'Astra Tower, New Town, India', at: '13.01,77.6' });
+  const result = await find('gym', { where: here.label, at: here.at, radius: '1' });
+  assert.deepEqual([result.location, result.center, result.radiusKm], [here.label, { lat: 13.01, lon: 77.6 }, 1]);
+  assert.ok(result.items.length && result.items.every((b) => b.distance <= 1));
+  const [recent] = (await (await get('/api/home')).json()).recent;
+  assert.deepEqual([recent.where, recent.position], [here.label, { lat: 13.01, lon: 77.6 }]);
+  // Still usable when the name service is down.
+  assert.deepEqual(await (await post('/api/here', { lat: -13, lon: 77 })).json(), { label: 'My location', at: '-13,77' });
+  for (const body of [{}, { lat: 'x', lon: 1 }, { lat: 95, lon: 1 }, { lat: 1, lon: '' }]) assert.equal((await post('/api/here', body)).status, 400);
+  assert.equal((await get('/api/search', { q: 'gym', where: 'x', at: '1' })).status, 400);
 });

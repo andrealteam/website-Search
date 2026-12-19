@@ -5,7 +5,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import qrcode from 'qrcode-generator';
 import { UserError } from './lib/net.js';
-import { geocode, searchArea, shortLabel, suggestPlaces } from './lib/geocode.js';
+import { geocode, placeName, searchArea, shortLabel, suggestPlaces } from './lib/geocode.js';
 import { NOT_OFFICIAL_REGEX, PlaceStore } from './lib/places.js';
 import { openStore } from './lib/store.js';
 import { findWebsite } from './lib/finder.js';
@@ -30,17 +30,26 @@ const STATIC = {
 };
 const PAGE_POLICY = "default-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; frame-src http: https:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
+// About 100 m is exact enough to search around, and avoids storing somebody's precise position.
+function readPosition(lat, lon) {
+  const [y, x] = [lat, lon].map((value) => (value === '' || value == null ? NaN : Math.round(Number(value) * 1000) / 1000));
+  if (!(Math.abs(y) <= 85 && Math.abs(x) <= 180)) throw new UserError('That position is not valid.');
+  return { lat: y, lon: x };
+}
+
 function readOptions(params) {
   const text = (name, max) => (params.get(name) || '').trim().slice(0, max);
   const query = text('q', 100);
   const location = text('where', 200);
   if (!query) throw new UserError('Enter a business type or name.');
   if (!location) throw new UserError('Enter a location.');
+  const at = text('at', 30);
   const radius = Number(params.get('radius') || 0);
   if (!(radius >= 0 && radius <= 30)) throw new UserError('The radius must be between 1 and 30 km.');
   return {
     query,
     location,
+    at: at ? readPosition(...at.split(',')) : null,
     radius: radius || null,
     website: ['yes', 'possible', 'unknown', 'no'].includes(params.get('website')) ? params.get('website') : 'any',
     phone: params.get('phone') === '1',
@@ -64,7 +73,7 @@ async function readJson(req) {
   }
 }
 
-export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, locate = geocode, find = findWebsite, googleKey, googleLimit, googleRequest } = {}) {
+export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, locate = geocode, nameOf = placeName, find = findWebsite, googleKey, googleLimit, googleRequest } = {}) {
   const store = await openStore({ dataDir, mongoUri });
   const google = new GoogleCheck({ key: googleKey, limit: googleLimit, store, request: googleRequest });
   await google.open();
@@ -145,7 +154,7 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
   }
 
   async function runSearch(options, limit, offset) {
-    const place = await locate(options.location, findLandmark);
+    const place = options.at ? { label: options.location, ...options.at, box: null } : await locate(options.location, findLandmark);
     const area = searchArea(place, options.radius);
     const { area: cached, downloaded } = await places.ensureArea(area.box);
     const run = (query) => places.search({ ...options, query, area: cached, box: area.box, center: place, radiusKm: area.radiusKm, limit, offset });
@@ -177,6 +186,8 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
       google: google.status(),
       leads: await store.countLeads(),
       recent: await store.recentSearches(),
+      // Where the start map opens before any search has been remembered with its position.
+      area: places.index.areas.at(-1)?.box || null,
     }),
 
     'GET /api/search': async (req, res, params) => {
@@ -184,9 +195,9 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
       const result = await runSearch(options, PAGE_SIZE, (options.page - 1) * PAGE_SIZE);
       const location = shortLabel(result.place.label);
       if (options.page === 1 && result.total) {
-        const search = { q: options.query, where: options.location, radius: options.radius, total: result.total, at: new Date().toISOString() };
+        const search = { q: options.query, where: options.location, radius: options.radius, position: options.at, center: { lat: result.place.lat, lon: result.place.lon }, total: result.total, at: new Date().toISOString() };
         // A failure to remember the search should not hide its results.
-        await store.saveSearch([options.query, options.location, options.radius || ''].join('|').toLowerCase(), search).catch((e) => console.warn('Could not save the search:', e.message));
+        await store.saveSearch([options.query, options.location, options.radius || '', ...(options.at ? ['here'] : [])].join('|').toLowerCase(), search).catch((e) => console.warn('Could not save the search:', e.message));
       }
       return {
         location,
@@ -270,6 +281,17 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
       if (address && !new URL(address).hostname.includes('.')) throw new UserError('That website address is not valid.');
       await rememberWebsite({ id, url: address, level: 'manual', checked: new Date().toISOString() });
       return applyWebsite(business);
+    },
+
+    // The browser's position, with a readable name. POST keeps it out of logs and history.
+    'POST /api/here': async (req) => {
+      const { lat, lon } = await readJson(req);
+      const position = readPosition(lat, lon);
+      const label = await nameOf(position.lat, position.lon).catch((error) => {
+        console.warn('Could not name the position:', error.message);
+        return '';
+      });
+      return { label: shortLabel(label) || 'My location', at: `${position.lat},${position.lon}` };
     },
 
     'GET /api/suggest': async (req, res, params) => {

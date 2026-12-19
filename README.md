@@ -17,6 +17,7 @@ If port 8765 is taken, set another one with the `PORT` environment variable.
 | --- | --- |
 | Business search | Type a category ("gym", "dentist") or a name ("Starbucks"), plus a location. Common misspellings are corrected. |
 | Website filter | Any, has a website, website to confirm, website not found yet, or confirmed no website. A Facebook, Zomato or similar page does not count as a website; it is shown separately. |
+| Current location | The target button in the "Where" field searches around you. Your browser asks for permission first. The position is rounded to about 100 m, and OpenStreetMap is asked for its name. |
 | Missing websites | When a listing has no website, the app looks for one. See "How websites are found". |
 | Contact numbers | Shown in international format, with email addresses where available. |
 | Call | Opens your device's calling app. On a computer without one, scan the QR code with your phone. |

@@ -21,6 +21,33 @@ function button(text, onClick, props = {}) {
   return node;
 }
 
+function icon(name) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use');
+  svg.setAttribute('class', 'icon');
+  svg.setAttribute('aria-hidden', 'true');
+  use.setAttribute('href', `#i-${name}`);
+  svg.append(use);
+  return svg;
+}
+
+// A button with an icon, and its text in a <span> so that setLabel can change it.
+function iconButton(name, text, onClick, props = {}) {
+  const node = button('', onClick, props);
+  node.append(icon(name), el('span', { textContent: text }));
+  return node;
+}
+
+// An icon without visible text needs a name for screen readers and a tooltip.
+function squareButton(name, title, onClick) {
+  const node = button('', onClick, { className: 'square', title });
+  node.setAttribute('aria-label', title);
+  node.append(icon(name));
+  return node;
+}
+
+const setLabel = (control, text) => { (control.querySelector('span') || control).textContent = text; };
+
 const link = (href, text) => el('a', { href, textContent: text, target: '_blank', rel: 'noopener noreferrer' });
 
 async function api(path, body) {
@@ -52,7 +79,8 @@ function showMessage(text, isError = false, ...extra) {
 
 /* ---------- Map ---------- */
 
-const map = L.map('map', { zoomControl: true }).setView([20, 10], 2);
+const map = L.map('map', { zoomControl: false }).setView([20, 10], 2);
+L.control.zoom({ position: 'topright' }).addTo(map);
 L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
   maxZoom: 19,
   attribution: '© <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
@@ -67,14 +95,14 @@ function drawMap() {
   layer.clearLayers();
   markers.clear();
   shown.forEach((business, i) => {
-    const marker = L.marker([business.lat, business.lon], { icon: pinIcon(i + 1), title: business.name, alt: business.name });
+    const marker = L.marker([business.lat, business.lon], { icon: pinIcon(i + 1, `s-${business.websiteStatus}`), title: business.name, alt: business.name });
     marker.on('click', () => select(business, { scroll: true }));
     markers.set(business.id, marker.addTo(layer));
   });
   const points = shown.map((b) => [b.lat, b.lon]);
   if (view === 'search' && data) {
     const center = [data.center.lat, data.center.lon];
-    L.marker(center, { icon: pinIcon('', 'center', 14), title: data.location, alt: data.location, zIndexOffset: -100 }).bindTooltip(data.location).addTo(layer);
+    L.marker(center, { icon: pinIcon('', hereAt ? 'here' : 'center', hereAt ? 18 : 14), title: data.location, alt: data.location, zIndexOffset: -100 }).bindTooltip(data.location).addTo(layer);
     if (data.radiusKm) {
       const circle = L.circle(center, { radius: data.radiusKm * 1000, color: '#0d6a58', weight: 1.5, fillOpacity: 0.04, interactive: false }).addTo(layer);
       points.push(circle.getBounds().getNorthEast(), circle.getBounds().getSouthWest());
@@ -90,7 +118,7 @@ function select(business, { scroll = false } = {}) {
   if (scroll) row?.scrollIntoView({ block: 'center', behavior: 'smooth' });
   shown.forEach((b, i) => {
     const marker = markers.get(b.id);
-    marker?.setIcon(pinIcon(i + 1, b.id === business.id ? 'selected' : ''));
+    marker?.setIcon(pinIcon(i + 1, b.id === business.id ? 'selected' : `s-${b.websiteStatus}`));
     marker?.setZIndexOffset(b.id === business.id ? 1000 : 0);
   });
   if ($('viewer').hidden) map.panInside([business.lat, business.lon], { padding: [60, 60] });
@@ -100,21 +128,31 @@ function select(business, { scroll = false } = {}) {
 
 const FIELDS = ['q', 'where', 'radius', 'website', 'category', 'sort'];
 
+// "22.586,88.49" while the Where field holds your own position; '' for a typed place.
+let hereAt = '';
+function setHere(at) {
+  hereAt = at;
+  $('locate').classList.toggle('on', Boolean(at));
+}
+
 function currentParams() {
   const params = new URLSearchParams();
   for (const id of FIELDS) {
     const value = $(id).value.trim();
     if (value) params.set(id, value);
   }
+  if (hereAt) params.set('at', hereAt);
   if ($('phone').checked) params.set('phone', '1');
   return params;
 }
 
 function showLoading() {
+  setHome(false);
+  $('google-off').hidden = true;
   $('start').hidden = true;
   $('heading').hidden = true;
   $('pager').hidden = true;
-  $('rows').replaceChildren(...Array.from({ length: 6 }, () => el('li', { className: 'loading' }, el('span'), el('div', {}, el('div', { className: 'bar' }), el('div', { className: 'bar' })))));
+  $('rows').replaceChildren(...Array.from({ length: 6 }, () => el('li', { className: 'loading' }, el('span'), el('div', {}, el('div', { className: 'bar' }), el('div', { className: 'bar' }), el('div', { className: 'bar' })))));
 }
 
 async function search({ toPage = 1, updateAddress = true } = {}) {
@@ -186,12 +224,26 @@ function renderSearch() {
 
 function renderCounts() {
   $('google-off').hidden = !(googleOff && view === 'search' && data.unknownWebsite);
-  $('heading').querySelector('p').textContent = data.total
-    ? [`${number(data.withPhone)} with a phone number`, `${number(data.withWebsite)} with a website`, data.possibleWebsite && `${number(data.possibleWebsite)} to confirm`, data.unknownWebsite && `${number(data.unknownWebsite)} website not found yet`, data.noWebsite && `${number(data.noWebsite)} confirmed without one`].filter(Boolean).join(' · ') : '';
+  $('heading').querySelector('p').textContent = data.total ? `${number(data.withPhone)} with a phone number` : '';
+  const tabs = [['', 'All', data.total], ['yes', 'Has a website', data.withWebsite], ['possible', 'To confirm', data.possibleWebsite],
+    ['unknown', 'Not found yet', data.unknownWebsite], ['no', 'No website', data.noWebsite]];
+  // Keep the keyboard focus when the counts change while websites are being found.
+  const focused = [...$('status-tabs').children].indexOf(document.activeElement);
+  $('status-tabs').replaceChildren(...tabs.map(([value, label, count]) => {
+    const tab = button('', () => {
+      keepSearchTerms();
+      $('website').value = value;
+      search();
+    }, { className: value && `s-${value}` });
+    tab.setAttribute('aria-pressed', String($('website').value === value));
+    tab.append(el('b', { textContent: number(count) }), el('span', {}, value && el('i'), label));
+    return tab;
+  }));
+  $('status-tabs').children[focused]?.focus();
 }
 
 function markActiveFilters() {
-  for (const id of ['website', 'category', 'lead-filter']) $(id).classList.toggle('active', Boolean($(id).value));
+  for (const id of ['category', 'lead-filter']) $(id).classList.toggle('active', Boolean($(id).value));
 }
 
 /* ---------- Leads ---------- */
@@ -201,6 +253,7 @@ function setView(next) {
   $('tab-search').toggleAttribute('aria-current', next === 'search');
   $('tab-leads').toggleAttribute('aria-current', next === 'leads');
   $('search-filters').hidden = next === 'leads';
+  if (next === 'leads') $('status-tabs').replaceChildren();
   $('lead-filter').hidden = next !== 'leads';
   $('find-all').hidden = next === 'leads';
 }
@@ -254,9 +307,11 @@ function renderList(items) {
 function renderRow(business, index) {
   const pin = button(index + 1, () => {
     closeViewer();
+    showMap(true);
     select(business);
     map.setView([business.lat, business.lon], Math.max(map.getZoom(), 16));
   }, { className: 'pin', title: 'Show on map' });
+  pin.setAttribute('aria-label', `Show ${business.name} on the map`);
   const details = [business.category, business.address].filter(Boolean).join(' · ');
   const row = el('li', {}, pin, el('div', {},
     el('div', { className: 'top' },
@@ -267,9 +322,12 @@ function renderRow(business, index) {
     el('div', { className: 'sub' }, details, details ? ' · ' : '', link(business.mapUrl, 'Google Maps')),
     el('div', { className: 'columns' }, contactCell(business), websiteCell(business), leadCell(business))));
   row.dataset.id = business.id;
+  row.className = `s-${business.websiteStatus}`;
   row.addEventListener('mouseenter', () => markers.get(business.id)?.setZIndexOffset(900));
   return row;
 }
+
+const callLink = (phone) => el('a', { className: 'button call', href: `tel:${phone.dial}` }, icon('phone'), el('span', { textContent: 'Call' }));
 
 function contactCell(business) {
   const cell = el('div');
@@ -278,9 +336,9 @@ function contactCell(business) {
     cell.append(
       el('div', { className: 'value', textContent: first.text }),
       el('div', { className: 'small' },
-        el('a', { className: 'call', href: `tel:${first.dial}`, textContent: 'Call' }),
+        callLink(first),
         copyButton(first.text),
-        button(others.length ? `${business.phones.length} numbers` : 'QR', () => openCallDialog(business), { title: 'Scan a code to call from your phone' })),
+        others.length ? iconButton('qr', `${business.phones.length} numbers`, () => openCallDialog(business)) : squareButton('qr', 'Scan a code to call from your phone', () => openCallDialog(business))),
     );
   } else cell.append(el('div', { className: 'none', textContent: 'No phone number' }));
   if (business.emails[0]) {
@@ -295,6 +353,8 @@ const SOURCES = {
   google: ['Google Maps', 'Google lists this website. Choose Save to keep it.'],
 };
 
+const siteLine = (kind, text) => el('div', { className: 'site-line' }, el('i'), el('span', { className: kind, textContent: text }));
+
 function websiteCell(business) {
   const cell = el('div', { className: 'website' });
   if (business.website) {
@@ -302,28 +362,29 @@ function websiteCell(business) {
     state.dataset.site = business.website;
     showSiteState(state);
     cell.append(
-      el('div', { className: 'value', textContent: host(business.website) }),
+      siteLine('value', host(business.website)),
       !SOURCES[business.websiteSource] ? '' : el('span', { className: 'tag', textContent: SOURCES[business.websiteSource][0], title: SOURCES[business.websiteSource][1] }),
-      el('div', { className: 'small' }, button('View website', () => openWebsite(business, business.website)), business.websiteSource === 'google' ? button('Save', () => saveWebsite(business, business.website), { title: 'Confirm this address to keep it and include it in exports' }) : button('Edit', () => openSiteDialog(business))),
+      el('div', { className: 'small' }, iconButton('globe', 'View website', () => openWebsite(business, business.website)), business.websiteSource === 'google' ? button('Save', () => saveWebsite(business, business.website), { title: 'Confirm this address to keep it and include it in exports' }) : squareButton('edit', 'Change the website', () => openSiteDialog(business))),
       state,
     );
   } else if (business.possibleWebsite) {
     cell.append(
-      el('div', { className: 'value', textContent: host(business.possibleWebsite) }),
+      siteLine('value', host(business.possibleWebsite)),
       el('span', { className: 'tag warn', textContent: 'Is this theirs?', title: 'The address fits this business, but the page does not show its contact details' }),
       el('div', { className: 'small' },
-        button('View', () => openWebsite(business, business.possibleWebsite)),
+        iconButton('globe', 'View', () => openWebsite(business, business.possibleWebsite)),
         button('Yes', () => saveWebsite(business, business.possibleWebsite)),
         button('No', () => openSiteDialog(business, ''), { title: 'Enter the right website, or save it empty if there is none' })),
     );
   } else if (business.checkWebsite && view === 'search') {
-    cell.append(el('div', { className: 'none', textContent: 'Looking for a website…' }));
+    cell.append(siteLine('none', 'Looking for a website…'));
   } else {
     const confirmed = business.websiteStatus === 'no';
-    const google = link(googleUrl(business), 'Check Google');
+    const google = link(googleUrl(business), '');
     google.className = 'button';
+    google.append(icon('search'), el('span', { textContent: 'Check Google' }));
     cell.append(
-      el('div', { className: 'none', textContent: confirmed ? 'No website (confirmed)' : 'Website not found yet' }),
+      siteLine('none', confirmed ? 'No website (confirmed)' : 'Website not found yet'),
       el('div', { className: 'small' }, !confirmed && google, button(confirmed ? 'Change' : 'Set', () => openSiteDialog(business), { title: 'Enter the website, or confirm that there is none' })),
     );
   }
@@ -334,7 +395,13 @@ function websiteCell(business) {
 
 function updateBusiness(business, changes) {
   Object.assign(business, changes);
-  rowOf(business.id)?.querySelector('.website').replaceWith(websiteCell(business));
+  const row = rowOf(business.id);
+  if (row) {
+    row.querySelector('.website').replaceWith(websiteCell(business));
+    const selected = row.classList.contains('selected');
+    row.className = `s-${business.websiteStatus}${selected ? ' selected' : ''}`;
+    if (!selected) markers.get(business.id)?.setIcon(pinIcon(shown.indexOf(business) + 1, `s-${business.websiteStatus}`));
+  }
   $('check-sites').disabled = !shown.some((b) => b.website);
 }
 
@@ -363,14 +430,14 @@ function leadCell(business) {
 }
 
 function copyButton(text) {
-  const node = button('Copy', async () => {
-    try {
-      await navigator.clipboard.writeText(text);
-      node.textContent = 'Copied';
-    } catch {
-      node.textContent = 'Copy failed';
-    }
-    setTimeout(() => { node.textContent = 'Copy'; }, 1500);
+  const node = squareButton('copy', 'Copy the number', async () => {
+    const copied = await navigator.clipboard.writeText(text).then(() => true, () => false);
+    node.replaceChildren(icon(copied ? 'check' : 'close'));
+    node.setAttribute('aria-label', copied ? 'Copied' : 'Copying failed');
+    setTimeout(() => {
+      node.replaceChildren(icon('copy'));
+      node.setAttribute('aria-label', 'Copy the number');
+    }, 1500);
   });
   return node;
 }
@@ -382,7 +449,7 @@ function openCallDialog(business) {
   dialog.querySelector('h2').textContent = business.name;
   $('call-numbers').replaceChildren(...business.phones.map((phone) => el('div', { className: 'call-number' },
     el('div', { className: 'value', textContent: phone.text }),
-    el('div', { className: 'small' }, el('a', { className: 'call', href: `tel:${phone.dial}`, textContent: 'Call' }), copyButton(phone.text)),
+    el('div', { className: 'small' }, callLink(phone), copyButton(phone.text)),
     el('img', { src: `/api/qr?tel=${encodeURIComponent(phone.dial)}`, alt: `QR code for ${phone.text}` }),
     el('p', { className: 'sub', textContent: 'Scan with your phone camera to call' }))));
   dialog.showModal();
@@ -452,7 +519,7 @@ async function findAllWebsites() {
   let failures = 0;
   let done = 0;
   try {
-    control.textContent = 'Stop';
+    setLabel(control, 'Stop');
     for (let p = 1, pages = 1; p <= pages && due.length < MAX_FIND_ALL && findingAll; p++) {
       params.set('page', p);
       const result = await api('/api/search?' + params);
@@ -464,13 +531,13 @@ async function findAllWebsites() {
       const result = await api('/api/website/find', { id: business.id }).catch(() => null);
       if (!result || result.googleFailed) failures++;
       if (result) showGoogle(result);
-      control.textContent = `Stop (${++done} of ${Math.min(due.length, MAX_FIND_ALL)})`;
+      setLabel(control, `Stop (${++done} of ${Math.min(due.length, MAX_FIND_ALL)})`);
     });
   } catch (error) {
     showMessage(error.message, true);
   }
   findingAll = false;
-  control.textContent = 'Find all websites';
+  setLabel(control, 'Find all websites');
   if (mine !== request) return;
   await search({ toPage: page, updateAddress: false });
   if (failures) showMessage(`${failures} checks failed, so those stay unknown. The Google status is shown at the bottom of the list.`, true);
@@ -536,9 +603,9 @@ async function checkAllSites() {
     } catch {
       node.textContent = 'Could not be tested';
     }
-    control.textContent = `Tested ${++done} of ${nodes.length}`;
+    setLabel(control, `Tested ${++done} of ${nodes.length}`);
   });
-  control.textContent = 'Test websites';
+  setLabel(control, 'Test websites');
   control.disabled = !shown.some((b) => b.website);
 }
 
@@ -600,9 +667,9 @@ function closeViewer() {
 /* ---------- Export ---------- */
 
 async function exportFile(format, control) {
-  const label = control.textContent;
+  const label = control.textContent.trim();
   control.disabled = true;
-  control.textContent = 'Exporting…';
+  setLabel(control, 'Exporting…');
   try {
     // Use the search that is on screen, not text typed since.
     const params = new URLSearchParams(location.search);
@@ -617,15 +684,63 @@ async function exportFile(format, control) {
   } catch (error) {
     showMessage(`Export failed: ${error.message}`, true);
   } finally {
-    control.textContent = label;
+    setLabel(control, label);
     control.disabled = false;
   }
 }
+
+/* ---------- Your location ---------- */
+
+const LOCATION_ERRORS = {
+  1: 'Location access is blocked. Allow it for this page in your browser (the icon beside the address), or type a place instead.',
+  2: 'Your device could not find its location. Check that location is turned on in your system settings, or type a place instead.',
+  3: 'Finding your location took too long. Try again, or type a place instead.',
+};
+
+// Fills in where you are. Searches straight away if there is something to search for.
+async function useMyLocation() {
+  const controls = [$('locate'), $('locate-start')];
+  const say = (text, isError) => (document.body.classList.contains('home') ? ($('start-message').textContent = text) : showMessage(text, isError));
+  if (!navigator.geolocation) return say('This browser cannot share your location. Type a place instead.', true);
+  for (const c of controls) Object.assign(c, { disabled: true }).classList.add('busy');
+  setLabel($('locate-start'), 'Finding your location…');
+  try {
+    const { coords } = await new Promise((resolve, reject) => {
+      navigator.geolocation.getCurrentPosition(resolve, reject, { enableHighAccuracy: true, timeout: 20000, maximumAge: 60000 });
+    });
+    const { label, at } = await api('/api/here', { lat: coords.latitude, lon: coords.longitude });
+    $('where').value = label;
+    setHere(at);
+    if (!$('radius').value) $('radius').value = '5';
+    // A computer without GPS can be kilometres off, so say so instead of searching the wrong area quietly.
+    const rough = coords.accuracy > 1500 ? `Your device only knows its location to within about ${Math.round(coords.accuracy / 1000)} km. If “${label}” is wrong, type your area instead.` : '';
+    if ($('q').value.trim()) {
+      await newSearch();
+      if (rough && data) showMessage(rough);
+    } else {
+      say(rough);
+      map.setView([coords.latitude, coords.longitude], 14);
+      layer.clearLayers();
+      L.marker([coords.latitude, coords.longitude], { icon: pinIcon('', 'here', 18), title: label, alt: label }).addTo(layer);
+      $('q').focus();
+    }
+  } catch (error) {
+    say(LOCATION_ERRORS[error.code] || error.message, true);
+  } finally {
+    for (const c of controls) Object.assign(c, { disabled: false }).classList.remove('busy');
+    setLabel($('locate-start'), 'Use my current location');
+  }
+}
+// Typing replaces the filled-in name instead of adding to it.
+$('where').addEventListener('click', () => hereAt && $('where').select());
+$('locate').addEventListener('click', useMyLocation);
+$('locate-start').addEventListener('click', useMyLocation);
 
 /* ---------- Location suggestions ---------- */
 
 let suggestTimer;
 $('where').addEventListener('input', (event) => {
+  setHere('');
   clearTimeout(suggestTimer);
   if (event.inputType === 'insertReplacementText' || !event.inputType) return; // a suggestion was picked
   const text = $('where').value.trim();
@@ -641,8 +756,10 @@ $('where').addEventListener('input', (event) => {
 function newSearch() {
   // A new search starts without the old category, which may not exist in the new results.
   $('category').value = '';
+  $('website').value = '';
   closeViewer();
-  search();
+  showMap(false);
+  return search();
 }
 $('search-form').addEventListener('submit', (event) => {
   event.preventDefault();
@@ -653,8 +770,9 @@ $('search-form').addEventListener('submit', (event) => {
 function keepSearchTerms() {
   const params = new URLSearchParams(location.search);
   for (const id of ['q', 'where', 'radius']) $(id).value = params.get(id) || '';
+  setHere(params.get('at') || '');
 }
-for (const id of ['website', 'category', 'sort', 'phone']) {
+for (const id of ['category', 'sort', 'phone']) {
   $(id).addEventListener('change', () => {
     keepSearchTerms();
     search();
@@ -675,11 +793,37 @@ $('tab-leads').addEventListener('click', () => openLeads());
 $('tab-search').addEventListener('click', () => {
   if (view === 'search') return;
   if ($('q').value.trim() && $('where').value.trim()) search();
-  else {
-    history.pushState(null, '', '/');
-    restore();
-  }
+  else goHome();
 });
+
+function goHome() {
+  history.pushState(null, '', '/');
+  restore();
+}
+$('brand').addEventListener('click', goHome);
+
+// On a small screen the map and the list take turns.
+function showMap(on) {
+  document.body.classList.toggle('show-map', on);
+  $('map-toggle').replaceChildren(icon(on ? 'list' : 'map'), el('span', { textContent: on ? 'List' : 'Map' }));
+}
+$('map-toggle').addEventListener('click', () => showMap(!document.body.classList.contains('show-map')));
+
+// The start screen holds the search form itself; everywhere else it is in the header.
+function setHome(on) {
+  document.body.classList.toggle('home', on);
+  const slot = $(on ? 'start-slot' : 'header-slot');
+  if ($('search-form').parentElement !== slot) slot.append($('search-form'));
+}
+
+const QUICK = [['gym', 'Gyms', 'gym'], ['restaurant', 'Restaurants', 'food'], ['school', 'Schools', 'school'], ['dentist', 'Dentists', 'care'],
+  ['hotel', 'Hotels', 'bed'], ['beauty salon', 'Salons', 'salon'], ['clothing store', 'Clothing', 'shop'], ['real estate agent', 'Real estate', 'home']];
+$('quick').append(...QUICK.map(([q, label, name]) => iconButton(name, label, () => {
+  $('q').value = q;
+  if ($('where').value.trim()) return newSearch();
+  $('start-message').textContent = `${label}: now enter a place, or use your current location.`;
+  return $('where').focus();
+})));
 
 async function showStart() {
   request++;
@@ -691,20 +835,44 @@ async function showStart() {
   $('search-button').disabled = false;
   showMessage('');
   renderList([]);
-  map.setView([20, 10], 2);
+  showMap(false);
+  setHome(true);
+  $('google-off').hidden = true;
+  $('start-message').textContent = '';
   $('start').hidden = false;
   const home = await loadHome();
-  $('recent').replaceChildren(...(home.recent.length ? [el('h3', { textContent: 'Recent searches' })] : []), ...home.recent.map((r) => {
+  drawRecent(home);
+  $('recent').replaceChildren(...(home.recent.length ? [el('h3', { textContent: 'Recent searches' })] : []), ...home.recent.slice(0, 6).map((r) => {
     const row = button('', () => {
       $('q').value = r.q;
       $('where').value = r.where;
       $('radius').value = r.radius || '';
+      setHere(r.position ? `${r.position.lat},${r.position.lon}` : '');
       newSearch();
     });
-    row.append(el('div', {}, el('strong', { textContent: r.q }), ` in ${r.where}${r.radius ? `, within ${r.radius} km` : ''}`), el('span', { textContent: `${number(r.total)} ${r.total === 1 ? 'result' : 'results'}` }));
+    row.title = `${r.q} in ${r.where}${r.radius ? `, within ${r.radius} km` : ''}`;
+    row.append(icon(r.position ? 'locate' : 'clock'), el('div', {}, el('strong', { textContent: r.q }), ` ${r.radius ? `${r.radius} km around` : 'in'} ${r.where}`), el('span', { textContent: number(r.total) }));
     return row;
   }));
   $('q').focus();
+}
+
+// The start map shows where you searched before.
+function drawRecent(home) {
+  layer.clearLayers();
+  const places = new Map(home.recent.filter((r) => r.center).map((r) => [`${r.center.lat},${r.center.lon}`, r]));
+  for (const r of places.values()) {
+    L.marker([r.center.lat, r.center.lon], { icon: pinIcon('', 's-yes', 22), title: r.where, alt: r.where }).bindTooltip(r.where).addTo(layer)
+      .on('click', () => {
+        $('where').value = r.where;
+        setHere(r.position ? `${r.position.lat},${r.position.lon}` : '');
+        $('q').focus();
+      });
+  }
+  const { area } = home;
+  if (places.size) map.fitBounds([...places.values()].map((r) => [r.center.lat, r.center.lon]), { padding: [80, 80], maxZoom: 13, animate: false });
+  else if (area) map.fitBounds([[area.south, area.west], [area.north, area.east]], { animate: false });
+  else map.setView([20, 10], 2);
 }
 
 async function loadHome() {
@@ -722,6 +890,7 @@ async function restore() {
   const params = new URLSearchParams(location.search);
   if (params.get('view') === 'leads') return openLeads({ updateAddress: false });
   for (const id of FIELDS) if (id !== 'category') $(id).value = params.get(id) || '';
+  setHere(params.get('at') || '');
   const category = params.get('category') || '';
   $('category').replaceChildren(el('option', { value: '', textContent: 'All categories' }), ...(category ? [el('option', { value: category, textContent: category })] : []));
   $('category').value = category;
