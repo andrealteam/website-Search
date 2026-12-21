@@ -98,6 +98,7 @@ Google Places has wider and fresher coverage, plus ratings and hours, but needs 
 
 - `server.js`: web server and API
 - `lib/places.js`: downloads, caches and searches business data
+- `lib/remote.js`: lets DuckDB read files from the internet
 - `lib/categories.js`: everyday words mapped to data categories; add your own here
 - `lib/geocode.js`, `lib/website.js`, `lib/format.js`: locations, website viewing, exports
 - `lib/finder.js`: finds missing websites

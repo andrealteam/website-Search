@@ -9,7 +9,7 @@ import { createApp, PAGE_POLICY } from '../server.js';
 import { postcodeIn, joinedSpellings, matchesEveryWord, searchArea, shortLabel } from '../lib/geocode.js';
 import { singular, suggestWord } from '../lib/categories.js';
 import { confidenceLabel, formatPhone, toBusiness, toCsv } from '../lib/format.js';
-import { NOT_OFFICIAL_REGEX } from '../lib/places.js';
+import { NOT_OFFICIAL_REGEX, PlaceStore } from '../lib/places.js';
 import { candidates, findWebsite, judge } from '../lib/finder.js';
 import { openStore } from '../lib/store.js';
 import { pickMatch } from '../lib/google.js';
@@ -443,4 +443,14 @@ test('online: says what is missing, and vercel.json matches the server', async (
   assert.equal(setupProblem({ mongoUri: 'x', password: 'long enough' }), null);
   const config = JSON.parse(fs.readFileSync(new URL('../vercel.json', import.meta.url)));
   assert.equal(config.headers[0].headers[0].value, PAGE_POLICY);
+});
+
+test('online: a failed download says which step went wrong', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'business-finder-remote-'));
+  const places = new PlaceStore(dir, { shared: { areas: async () => [] } });
+  await places.open();
+  t.after(() => { places.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  t.mock.method(globalThis, 'fetch', async () => new Response('', { status: 403 }));
+  const release = { id: 'test', files: [{ url: 'https://example.com/x.parquet', bbox: [77, 12, 78, 14] }] };
+  await assert.rejects(places.download(box, release), /Details: fetching the network extension: extensions\.duckdb\.org answered 403/);
 });
