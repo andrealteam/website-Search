@@ -5,11 +5,12 @@
   "private": true,
   "type": "module",
   "engines": {
-    "node": ">=20.12"
+    "node": ">=20.12 <25"
   },
   "scripts": {
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node --test",
+    "check-mongo": "node scripts/check-mongo.mjs"
   },
   "dependencies": {
     "@duckdb/node-api": "^2.0.1-r.1",

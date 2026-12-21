@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { Readable } from 'node:stream';
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
@@ -10,6 +11,7 @@ import { NOT_OFFICIAL_REGEX, PlaceStore } from './lib/places.js';
 import { openStore } from './lib/store.js';
 import { findWebsite } from './lib/finder.js';
 import { GoogleCheck } from './lib/google.js';
+import { Auth } from './lib/auth.js';
 import { categoryLabel, suggestWord } from './lib/categories.js';
 import { LEAD_STATUSES, toBusiness, toCsv, toExcel } from './lib/format.js';
 import { checkWebsite, fetchPreview, parseUrl } from './lib/website.js';
@@ -20,15 +22,18 @@ const EXPORT_LIMIT = 50000;
 const NOT_OFFICIAL = new RegExp(NOT_OFFICIAL_REGEX, 'i');
 const RECHECK_AFTER = 30 * 24 * 60 * 60 * 1000;
 const FINDER_VERSION = 3; // Raise when lib/finder.js gets better, so that old "none" answers are tried again.
-const STATIC = {
+export const STATIC = {
   '/': ['index.html', 'text/html; charset=utf-8'],
   '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
+  '/login.html': ['login.html', 'text/html; charset=utf-8'],
+  '/login.js': ['login.js', 'text/javascript; charset=utf-8'],
   '/style.css': ['style.css', 'text/css; charset=utf-8'],
   '/leaflet.js': ['../node_modules/leaflet/dist/leaflet.js', 'text/javascript; charset=utf-8'],
   '/leaflet.css': ['../node_modules/leaflet/dist/leaflet.css', 'text/css; charset=utf-8'],
   '/font.woff2': ['../node_modules/@fontsource-variable/public-sans/files/public-sans-latin-wght-normal.woff2', 'font/woff2'],
 };
-const PAGE_POLICY = "default-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; frame-src http: https:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
+// vercel.json repeats this for the pages that Vercel serves itself.
+export const PAGE_POLICY = "default-src 'self'; img-src 'self' data: https://tile.openstreetmap.org; frame-src http: https:; base-uri 'none'; form-action 'self'; frame-ancestors 'none'";
 
 // About 100 m is exact enough to search around, and avoids storing somebody's precise position.
 function readPosition(lat, lon) {
@@ -66,6 +71,8 @@ async function readJson(req) {
     body += chunk;
     if (body.length > 20000) throw new UserError('Request too large.', 413);
   }
+  // Vercel may have read the request already.
+  if (!body && req.body) return typeof req.body === 'string' ? JSON.parse(req.body) : req.body;
   try {
     return JSON.parse(body);
   } catch {
@@ -73,13 +80,42 @@ async function readJson(req) {
   }
 }
 
-export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, locate = geocode, nameOf = placeName, find = findWebsite, googleKey, googleLimit, googleRequest } = {}) {
-  const store = await openStore({ dataDir, mongoUri });
+export function readSettings(env = process.env) {
+  return {
+    mongoUri: env.MONGODB_URI?.trim(),
+    password: env.APP_PASSWORD?.trim(),
+    googleKey: env.GOOGLE_PLACES_API_KEY?.trim(),
+    googleLimit: Math.max(0, Number(env.GOOGLE_MONTHLY_LIMIT || 1000) || 0),
+  };
+}
+
+// In pieces, because Vercel limits a response that is sent in one go to 4.5 MB.
+function sendBody(res, body) {
+  const data = Buffer.from(body);
+  const pieces = Array.from({ length: Math.ceil(data.length / 65536) }, (_, i) => data.subarray(i * 65536, (i + 1) * 65536));
+  Readable.from(pieces).pipe(res);
+}
+
+// online: running on Vercel, where several copies may run at once and nothing on disk lasts.
+export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, locate = geocode, nameOf = placeName, find = findWebsite, googleKey, googleLimit, googleRequest, password, online = false, openStorage = openStore } = {}) {
+  const store = await openStorage({ dataDir, mongoUri });
+  const auth = new Auth({ password, store, secure: online });
+  await auth.open();
   const google = new GoogleCheck({ key: googleKey, limit: googleLimit, store, request: googleRequest });
   await google.open();
   const googleAnswers = new Map(); // business id -> website or '', for this session only
-  const places = new PlaceStore(dataDir);
+  const places = new PlaceStore(dataDir, { shared: online ? store : null });
   await places.open();
+  let syncedAt = Date.now();
+  // Another copy of the app may have found or saved websites in the meantime.
+  async function syncWebsites() {
+    if (!online) return;
+    const started = Date.now();
+    const changed = (await store.websites(new Date(syncedAt - 60000).toISOString())).filter((s) => websites.get(s.id)?.checked !== s.checked);
+    syncedAt = started;
+    for (const site of changed) websites.set(site.id, site);
+    await places.setWebsites(changed);
+  }
   const websites = new Map((await store.websites()).map((site) => [site.id, site]));
   await places.setWebsites([...websites.values()]);
 
@@ -101,9 +137,10 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
     });
   }
 
-  async function oneBusiness(id) {
+  async function oneBusiness({ id, lat, lon }) {
     if (typeof id !== 'string' || !/^[\w-]{8,64}$/.test(id)) throw new UserError('Unknown business.');
-    const row = await places.byId(id);
+    await syncWebsites();
+    const row = await places.byId(id, Number.isFinite(lat) && Number.isFinite(lon) ? { lat, lon } : null);
     if (row) return (await withLeads([row]))[0];
     // Its area may have left the cache; a saved lead still carries its details.
     const [lead] = await store.leads([id]);
@@ -139,9 +176,10 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
   }
 
   async function allLeads() {
+    await syncWebsites();
     const result = [];
     for (const lead of await store.leads()) {
-      const business = lead.business || await oneBusiness(lead.id).catch(() => null);
+      const business = lead.business || await oneBusiness(lead).catch(() => null);
       if (business) result.push({ ...applyWebsite({ ...business, id: lead.id }), lead: { status: lead.status, note: lead.note } });
     }
     return result;
@@ -154,6 +192,7 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
   }
 
   async function runSearch(options, limit, offset) {
+    await syncWebsites();
     const place = options.at ? { label: options.location, ...options.at, box: null } : await locate(options.location, findLandmark);
     const area = searchArea(place, options.radius);
     const { area: cached, downloaded } = await places.ensureArea(area.box);
@@ -176,13 +215,24 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
       'Content-Type': excel ? 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' : 'text/csv; charset=utf-8',
       'Content-Disposition': `attachment; filename="${slug}.${excel ? 'xlsx' : 'csv'}"`,
     });
-    res.end(body);
+    sendBody(res, body);
   }
 
   const routes = {
+    'POST /api/login': async (req, res) => {
+      await auth.signIn(req, res, (await readJson(req)).password);
+      return { ok: true };
+    },
+
+    'POST /api/logout': async (req, res) => {
+      auth.signOut(res);
+      return { ok: true };
+    },
+
     'GET /api/home': async () => ({
       statuses: LEAD_STATUSES,
       storage: store.label,
+      login: auth.required,
       google: google.status(),
       leads: await store.countLeads(),
       recent: await store.recentSearches(),
@@ -232,10 +282,10 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
     'GET /api/leads/export': async (req, res, params) => sendExport(res, await allLeads(), 'leads', params.get('format')),
 
     'POST /api/lead': async (req) => {
-      const { id, status, note } = await readJson(req);
+      const { id, status, note, lat, lon } = await readJson(req);
       if (!LEAD_STATUSES.includes(status)) throw new UserError('Unknown call status.');
       if (typeof note !== 'string' || note.length > 1000) throw new UserError('Notes can be at most 1,000 characters.');
-      const { lead, checkWebsite: _, ...business } = withoutGoogle(await oneBusiness(id));
+      const { lead, checkWebsite: _, ...business } = withoutGoogle(await oneBusiness({ id, lat, lon }));
       if (status || note.trim()) await store.saveLead({ id, status, note: note.trim(), updated: new Date().toISOString(), business });
       else await store.deleteLead(id);
       return { leads: await store.countLeads() };
@@ -243,7 +293,7 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
 
     // Looks for a website the public listing does not have: free guesses first, then Google if connected.
     'POST /api/website/find': async (req) => {
-      let business = await oneBusiness((await readJson(req)).id);
+      let business = await oneBusiness(await readJson(req));
       if (!business.checkWebsite) return business;
       if (guessIsDue(business)) {
         const { url, level } = await find(business);
@@ -273,8 +323,8 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
 
     // Confirm, correct or remove a website by hand. An empty address means "has no website".
     'POST /api/website/set': async (req) => {
-      const { id, url } = await readJson(req);
-      const business = await oneBusiness(id);
+      const { id, url, lat, lon } = await readJson(req);
+      const business = await oneBusiness({ id, lat, lon });
       if (typeof url !== 'string' || url.length > 500) throw new UserError('That website address is not valid.');
       const text = url.trim();
       const address = text && parseUrl(/^https?:\/\//i.test(text) ? text : `https://${text}`).href;
@@ -310,7 +360,7 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
         'Content-Security-Policy': `sandbox ${scripts ? 'allow-scripts ' : ''}allow-popups allow-popups-to-escape-sandbox`,
         'Referrer-Policy': 'no-referrer',
       });
-      res.end(body);
+      sendBody(res, body);
     },
 
     'GET /api/qr': async (req, res, params) => {
@@ -324,7 +374,7 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
     },
   };
 
-  const server = http.createServer(async (req, res) => {
+  async function handle(req, res) {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
     const sendJson = (status, value) => {
@@ -337,7 +387,8 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
       const host = (req.headers.host || '').replace(/:\d+$/, '');
       const site = req.headers['sec-fetch-site'];
       const isApi = url.pathname.startsWith('/api/');
-      if (!['localhost', '127.0.0.1', '[::1]'].includes(host) || (isApi && site && !['same-origin', 'none'].includes(site))) {
+      // Online, Vercel only passes on requests for this project's own addresses.
+      if ((!online && !['localhost', '127.0.0.1', '[::1]'].includes(host)) || (isApi && site && !['same-origin', 'none'].includes(site))) {
         throw new UserError('Forbidden.', 403);
       }
       if (STATIC[url.pathname] && req.method === 'GET') {
@@ -346,7 +397,9 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
         res.end(fs.readFileSync(path.join(ROOT, 'public', file)));
         return;
       }
-      const route = routes[`${req.method} ${url.pathname}`];
+      const name = `${req.method} ${url.pathname}`;
+      if (isApi && name !== 'POST /api/login' && !auth.signedIn(req)) throw new UserError('Sign in first.', 401);
+      const route = routes[name];
       if (!route) throw new UserError('Not found.', 404);
       const value = await route(req, res, url.searchParams);
       if (value !== undefined) sendJson(200, value);
@@ -355,12 +408,14 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
       if (res.headersSent) return res.destroy();
       sendJson(error.status || 500, { error: error instanceof UserError ? error.message : 'Something went wrong. Please try again.' });
     }
-  });
+  }
+
+  const server = http.createServer(handle);
   server.on('close', () => {
     places.close();
     store.close();
   });
-  return { server, places, store };
+  return { server, handle, places, store };
 }
 
 function openBrowser(url) {
@@ -376,12 +431,9 @@ if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.me
   }
   const firstPort = Number(process.env.PORT) || 8765;
   let port = firstPort;
-  const mongoUri = process.env.MONGODB_URI?.trim();
-  const { server } = await createApp({
-    mongoUri,
-    googleKey: process.env.GOOGLE_PLACES_API_KEY?.trim(),
-    googleLimit: Math.max(0, Number(process.env.GOOGLE_MONTHLY_LIMIT || 1000) || 0),
-  }).catch((error) => {
+  const settings = readSettings();
+  const { mongoUri } = settings;
+  const { server } = await createApp(settings).catch((error) => {
     console.error(mongoUri && /^Mongo/.test(error.name)
       ? `Could not connect to MongoDB: ${error.message.replaceAll(mongoUri, 'the configured address')}\nCheck MONGODB_URI in the .env file, and that your IP address is allowed if you use Atlas.`
       : error);

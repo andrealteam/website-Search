@@ -87,7 +87,7 @@ What can still cost money: your internet connection, and the calls themselves at
 - **The first search in an area downloads its data.** This took 14 to 50 seconds in tests. Later searches there take about a second or less. The latest 40 areas are kept in `data/cache`, which is safe to delete.
 - **One search covers at most about 30 km around a centre.** Search a large region city by city.
 - **Some preview copies look incomplete.** Use "Open in new tab" for the full site.
-- **It is built for one person on one computer.** It has no login and only accepts connections from the same computer. Putting it on the internet would need a login, a server (free plans are usually limited) and your own location service for heavy use.
+- **On your own computer it needs no login** and only accepts connections from that computer. Online it always asks for the password; see below. Heavy use would need your own location service.
 - **Calling rules apply.** Before sales calls, check the rules where you operate, such as do-not-call registers.
 
 ### If you need Google's data later
@@ -104,5 +104,26 @@ Google Places has wider and fresher coverage, plus ratings and hours, but needs 
 - `lib/google.js`: the optional Google check
 - `lib/store.js`: saves leads to files or MongoDB
 - `public/`: the interface, with no build step
-- `npm test`: automated tests, no internet needed. Set `MONGODB_TEST_URI` to a throwaway database to test MongoDB too
+- `npm test`: automated tests, no internet needed
+- `npm run check-mongo`: tries out your MongoDB connection
+- `lib/auth.js`: the login; `api/index.js` and `vercel.json`: running on Vercel
 - `data/leads.json`: your leads when MongoDB is not used; back this up
+
+## Putting it online with Vercel
+
+Vercel's free Hobby plan is only for personal or non-commercial use. Work for a company needs the paid Pro plan.
+
+1. Create a free cluster on [MongoDB Atlas](https://www.mongodb.com/atlas), preferably in Mumbai. Add a database user, and under **Network Access** allow `0.0.0.0/0` (Vercel has no fixed address, so the database password must be long and random).
+2. Put the connection string in `.env` as `MONGODB_URI` and run `npm run check-mongo`. It uses a separate database and removes it afterwards. Starting the app once then copies your saved leads to MongoDB.
+3. Sign in to [Vercel](https://vercel.com) with GitHub, choose **Add New > Project** and import the repository. Leave the build settings as they are.
+4. Under **Environment Variables** add:
+   - `MONGODB_URI`: the connection string
+   - `APP_PASSWORD`: the password for opening the app, at least 10 characters
+   - `GOOGLE_PLACES_API_KEY`: optional
+5. Choose **Deploy**. Later pushes to `main` update the site by themselves. After changing a variable, redeploy.
+
+Good to know:
+
+- Everybody uses the same password and sees the same leads. Changing `APP_PASSWORD` signs everybody out.
+- Downloaded areas are kept in MongoDB, up to 250 MB; the oldest are removed first. The first search in a new area can take up to a minute.
+- Never put `.env` on GitHub.

@@ -50,6 +50,15 @@ const setLabel = (control, text) => { (control.querySelector('span') || control)
 
 const link = (href, text) => el('a', { href, textContent: text, target: '_blank', rel: 'noopener noreferrer' });
 
+// Leaves the page, so whoever is waiting for an answer never gets one.
+function signInAgain() {
+  location.replace('/login.html?' + new URLSearchParams({ next: location.pathname + location.search }));
+  return new Promise(() => {});
+}
+
+// How the server finds a business again.
+const ref = ({ id, lat, lon }) => ({ id, lat, lon });
+
 async function api(path, body) {
   let response;
   try {
@@ -57,8 +66,10 @@ async function api(path, body) {
   } catch {
     throw new Error('Cannot reach Business Finder. Check that it is still running.');
   }
-  const result = await response.json();
-  if (!response.ok) throw new Error(result.error);
+  if (response.status === 401) return signInAgain();
+  // A crashed or overloaded server may answer with something other than JSON.
+  const result = await response.json().catch(() => ({ error: 'The server did not answer properly. Please try again.' }));
+  if (!response.ok || (result.error && !Array.isArray(result))) throw new Error(result.error);
   return result;
 }
 
@@ -415,7 +426,7 @@ function leadCell(business) {
   const save = async () => {
     const lead = { status: status.value, note: note.value };
     try {
-      const result = await api('/api/lead', { id: business.id, ...lead });
+      const result = await api('/api/lead', { ...ref(business), ...lead });
       business.lead = lead;
       status.classList.toggle('set', Boolean(lead.status));
       $('lead-count').textContent = number(result.leads);
@@ -471,7 +482,7 @@ async function findMissingWebsites() {
   await pool(shown.filter((b) => b.checkWebsite), 5, async (business) => {
     if (mine !== request) return;
     try {
-      const found = await api('/api/website/find', { id: business.id });
+      const found = await api('/api/website/find', ref(business));
       if (mine !== request) return;
       countChange(business.websiteStatus, found.websiteStatus);
       updateBusiness(business, pickWebsite(found));
@@ -528,7 +539,7 @@ async function findAllWebsites() {
     }
     await pool(due.slice(0, MAX_FIND_ALL), 6, async (business) => {
       if (!findingAll || mine !== request) return;
-      const result = await api('/api/website/find', { id: business.id }).catch(() => null);
+      const result = await api('/api/website/find', ref(business)).catch(() => null);
       if (!result || result.googleFailed) failures++;
       if (result) showGoogle(result);
       setLabel(control, `Stop (${++done} of ${Math.min(due.length, MAX_FIND_ALL)})`);
@@ -546,7 +557,7 @@ $('find-all').addEventListener('click', findAllWebsites);
 
 async function saveWebsite(business, url) {
   try {
-    const result = await api('/api/website/set', { id: business.id, url });
+    const result = await api('/api/website/set', { ...ref(business), url });
     countChange(business.websiteStatus, result.websiteStatus);
     updateBusiness(business, pickWebsite(result));
   } catch (error) {
@@ -567,7 +578,7 @@ $('site-cancel').addEventListener('click', () => $('site-dialog').close());
 $('site-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   try {
-    const result = await api('/api/website/set', { id: editing.id, url: $('site-url').value });
+    const result = await api('/api/website/set', { ...ref(editing), url: $('site-url').value });
     countChange(editing.websiteStatus, result.websiteStatus);
     updateBusiness(editing, pickWebsite(result));
     $('site-dialog').close();
@@ -676,6 +687,7 @@ async function exportFile(format, control) {
     params.delete('page');
     params.set('format', format);
     const response = await fetch((view === 'leads' ? '/api/leads/export?' : '/api/export?') + params);
+    if (response.status === 401) return await signInAgain();
     if (!response.ok) throw new Error((await response.json()).error);
     const name = /filename="([^"]+)"/.exec(response.headers.get('Content-Disposition'))[1];
     const anchor = el('a', { href: URL.createObjectURL(await response.blob()), download: name });
@@ -801,6 +813,7 @@ function goHome() {
   restore();
 }
 $('brand').addEventListener('click', goHome);
+$('sign-out').addEventListener('click', () => api('/api/logout', {}).then(() => location.replace('/login.html'), (error) => showMessage(error.message, true)));
 
 // On a small screen the map and the list take turns.
 function showMap(on) {
@@ -879,6 +892,7 @@ async function loadHome() {
   const home = await api('/api/home');
   statuses = home.statuses;
   $('storage').textContent = home.storage;
+  $('sign-out').hidden = !home.login;
   showGoogle(home);
   $('lead-count').textContent = number(home.leads);
   return home;

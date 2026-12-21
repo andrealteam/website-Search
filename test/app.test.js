@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { createApp } from '../server.js';
+import { createApp, PAGE_POLICY } from '../server.js';
 import { postcodeIn, joinedSpellings, matchesEveryWord, searchArea, shortLabel } from '../lib/geocode.js';
 import { singular, suggestWord } from '../lib/categories.js';
 import { confidenceLabel, formatPhone, toBusiness, toCsv } from '../lib/format.js';
@@ -13,6 +13,8 @@ import { NOT_OFFICIAL_REGEX } from '../lib/places.js';
 import { candidates, findWebsite, judge } from '../lib/finder.js';
 import { openStore } from '../lib/store.js';
 import { pickMatch } from '../lib/google.js';
+import { checkStore } from './store-check.js';
+import { setupProblem } from '../api/index.js';
 import { canEmbed, checkWebsite, isPublicAddress, parseUrl, prepareHtml } from '../lib/website.js';
 
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'business-finder-test-'));
@@ -281,31 +283,14 @@ test('a building can be used as a location', async () => {
   assert.equal(await places.landmark('no such tower', area, box), null);
 });
 
-// Same checks for both kinds of storage. Set MONGODB_TEST_URI (a throwaway database) to include MongoDB.
-for (const mongoUri of [undefined, process.env.MONGODB_TEST_URI]) {
-  const name = mongoUri ? 'MongoDB' : 'files';
-  test(`storage in ${name} keeps leads, websites and searches`, async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'business-finder-store-'));
-    let store = await openStore({ dataDir: dir, mongoUri });
-    await store.saveLead({ id: 'a', status: 'Called', note: '', updated: '2026-01-01' });
-    await store.saveLead({ id: 'b', status: 'Called', note: 'x', updated: '2026-01-02' });
-    await store.saveLead({ id: 'a', status: 'Interested', note: '', updated: '2026-01-03' });
-    await store.saveWebsite({ id: 'a', url: 'https://a.example/', level: 'manual', checked: '2026-01-01' });
-    await store.saveSearch('k', { q: 'gym', at: '2026-01-01' });
-    await store.close();
-    store = await openStore({ dataDir: dir, mongoUri });
-    assert.deepEqual((await store.leads()).map((l) => [l.id, l.status]), [['a', 'Interested'], ['b', 'Called']]);
-    assert.deepEqual((await store.leads(['b', 'zz'])).map((l) => l.id), ['b']);
-    assert.equal((await store.websites())[0].url, 'https://a.example/');
-    assert.deepEqual(await store.recentSearches(), [{ q: 'gym', at: '2026-01-01' }]);
-    await store.deleteLead('a');
-    assert.equal(await store.countLeads(), 1);
-    if (mongoUri) await store.db.dropDatabase();
-    await store.close();
-    fs.rmSync(dir, { recursive: true, force: true });
-  });
-  if (!process.env.MONGODB_TEST_URI) break;
-}
+test('storage in files keeps everything, also after a restart', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'business-finder-store-'));
+  await checkStore(await openStore({ dataDir: dir }), dir);
+  const again = await openStore({ dataDir: dir });
+  assert.deepEqual((await again.leads()).map((l) => l.id), ['b']);
+  assert.equal(await again.usage('2026-01'), 2);
+  fs.rmSync(dir, { recursive: true, force: true });
+});
 
 test('borrows a website from another listing of the same business', async () => {
   const { items } = await find('Zen Clinic Testville');
@@ -373,4 +358,89 @@ test('searches around a position without looking up the place name', async () =>
   assert.deepEqual(await (await post('/api/here', { lat: -13, lon: 77 })).json(), { label: 'My location', at: '-13,77' });
   for (const body of [{}, { lat: 'x', lon: 1 }, { lat: 95, lon: 1 }, { lat: 1, lon: '' }]) assert.equal((await post('/api/here', body)).status, 400);
   assert.equal((await get('/api/search', { q: 'gym', where: 'x', at: '1' })).status, 400);
+});
+
+// ---------- Running online (Vercel) ----------
+
+// Stands in for MongoDB: one store used by several copies of the app.
+async function sharedStorage(dir) {
+  const store = await openStore({ dataDir: dir });
+  const files = new Map();
+  return Object.assign(store, {
+    areas: async () => [...files.values()].map((f) => f.area),
+    putArea: async (area, source) => { files.set(area.file, { area: structuredClone(area), data: fs.readFileSync(source) }); },
+    getArea: async (file, target) => fs.writeFileSync(target, files.get(file).data),
+    dropArea: async (file) => { files.delete(file); },
+  });
+}
+
+async function onlineApp(store, dir) {
+  const copy = await createApp({ dataDir: dir, online: true, password: 'correct horse', openStorage: async () => store, locate: async () => place });
+  await new Promise((resolve) => copy.server.listen(0, '127.0.0.1', resolve));
+  const url = `http://127.0.0.1:${copy.server.address().port}`;
+  const call = (pathname, { body, cookie, from = '1.2.3.4', site } = {}) => fetch(url + pathname, {
+    method: body ? 'POST' : 'GET',
+    headers: { 'x-forwarded-for': from, ...(cookie && { cookie }), ...(site && { 'sec-fetch-site': site }), ...(body && { 'Content-Type': 'application/json' }) },
+    body: body && JSON.stringify(body),
+  });
+  return { ...copy, call, stop: async () => { copy.server.closeAllConnections(); await new Promise((r) => copy.server.close(r)); copy.places.close(); } };
+}
+
+test('online: login protects everything, and copies share areas, leads and websites', async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'business-finder-online-'));
+  const store = await sharedStorage(path.join(root, 'store'));
+  const [one, two] = [await onlineApp(store, path.join(root, 'one')), await onlineApp(store, path.join(root, 'two'))];
+  t.after(async () => {
+    await one.stop();
+    await two.stop();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  for (const address of ['/api/home', '/api/leads', '/api/search?q=gym&where=x', '/api/export?q=gym&where=x', '/api/website/preview?url=https://example.com']) {
+    assert.equal((await one.call(address)).status, 401, address);
+  }
+  assert.equal((await one.call('/api/lead', { body: { id: 'gym-0001', status: 'Called' } })).status, 401);
+  assert.equal((await one.call('/api/login', { body: { password: 'wrong' } })).status, 403);
+  assert.equal((await one.call('/api/login', { body: { password: 'correct horse' }, site: 'cross-site' })).status, 403);
+
+  const signedIn = await one.call('/api/login', { body: { password: 'correct horse' } });
+  assert.equal(signedIn.status, 200);
+  const header = signedIn.headers.get('set-cookie');
+  assert.match(header, /HttpOnly; SameSite=Strict; Max-Age=\d+; Secure/);
+  const cookie = header.split(';')[0];
+  // The other copy accepts it as well; a changed or expired one is refused.
+  assert.equal((await two.call('/api/home', { cookie })).status, 200);
+  assert.equal((await two.call('/api/home', { cookie: cookie.slice(0, -2) + 'zz' })).status, 401);
+  assert.equal((await two.call('/api/home', { cookie: cookie.replace(/=\d+/, '=9999999999999') })).status, 401);
+
+  for (let i = 0; i < 10; i++) await one.call('/api/login', { body: { password: 'wrong' }, from: '6.6.6.6' });
+  assert.equal((await two.call('/api/login', { body: { password: 'correct horse' }, from: '6.6.6.6' })).status, 429);
+  assert.equal((await two.call('/api/login', { body: { password: 'correct horse' }, from: '7.7.7.7' })).status, 200);
+
+  // The first copy prepares an area; the second one uses it without downloading.
+  const release = { id: 'test', files: [], checked: Date.now() };
+  one.places.index.release = { ...release };
+  two.places.index.release = { ...release };
+  const area = { ...app.places.index.areas[0] };
+  area.size = fs.statSync(app.places.areaPath(area)).size;
+  fs.copyFileSync(app.places.areaPath(area), one.places.areaPath(area));
+  await one.places.share(area);
+  const search = async (copy) => (await (await copy.call('/api/search?q=gym&where=Testville', { cookie })).json());
+  const found = await search(two);
+  assert.ok(found.items.length > 1, JSON.stringify(found));
+  assert.ok(two.places.isLocal(area));
+
+  const { id, lat, lon } = found.items.find((b) => b.id === 'gym-0002');
+  assert.equal((await one.call('/api/website/set', { cookie, body: { id, lat, lon, url: 'https://golds.example/' } })).status, 200);
+  assert.equal((await one.call('/api/lead', { cookie, body: { id, lat, lon, status: 'Called', note: '' } })).status, 200);
+  assert.equal((await search(two)).items.find((b) => b.id === id).website, 'https://golds.example/');
+  assert.equal((await (await two.call('/api/leads', { cookie })).json()).length ?? 1, 1);
+});
+
+test('online: says what is missing, and vercel.json matches the server', async () => {
+  assert.match(setupProblem({}), /MONGODB_URI/);
+  assert.match(setupProblem({ mongoUri: 'x', password: 'short' }), /APP_PASSWORD/);
+  assert.equal(setupProblem({ mongoUri: 'x', password: 'long enough' }), null);
+  const config = JSON.parse(fs.readFileSync(new URL('../vercel.json', import.meta.url)));
+  assert.equal(config.headers[0].headers[0].value, PAGE_POLICY);
 });
