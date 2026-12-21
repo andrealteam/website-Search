@@ -360,6 +360,23 @@ test('searches around a position without looking up the place name', async () =>
   assert.equal((await get('/api/search', { q: 'gym', where: 'x', at: '1' })).status, 400);
 });
 
+test('searches inside the results by name, type, address and phone', async () => {
+  const all = await find('gym');
+  assert.equal(all.matching, all.total);
+  const named = await find('gym', { find: "GOLD'S" });
+  assert.deepEqual(named.ids, ['gym-0002']);
+  assert.deepEqual([named.total, named.matching, named.filtered, named.withWebsite + named.possibleWebsite + named.unknownWebsite + named.noWebsite], [all.total, 1, 1, 1]);
+  assert.deepEqual((await find('gym', { find: 'gol gym' })).ids, ['gym-0002']); // part of a word, any order
+  assert.deepEqual((await find('gym', { find: '99000 67512' })).ids, ['gym-0002']);
+  assert.deepEqual((await find('gym', { find: '560001 main' })).ids, all.ids);
+  assert.deepEqual((await find('gym', { find: 'far', phone: '1' })).ids, []);
+  const none = await find('gym', { find: "x' OR true --" });
+  assert.deepEqual([none.httpStatus, none.total, none.filtered], [200, all.total, 0]);
+  assert.equal((await find('gym', { find: '%' })).filtered, all.total); // only punctuation: nothing to look for
+  const csv = await (await get('/api/export', { q: 'gym', where: 'Testville', find: 'gold', format: 'csv' })).text();
+  assert.equal(csv.trim().split('\n').length, 2);
+});
+
 // ---------- Running online (Vercel) ----------
 
 // Stands in for MongoDB: one store used by several copies of the app.

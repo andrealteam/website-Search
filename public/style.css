@@ -127,6 +127,11 @@ aside { position: relative; }
 #heading h2 { font-size: 24px; line-height: 1.2; font-weight: 750; letter-spacing: -.02em; text-wrap: balance; }
 #heading p { color: var(--muted); margin-top: 3px; }
 #toolbar { position: sticky; top: 0; z-index: 2; padding: 14px 20px 12px; background: var(--ground); }
+#find-box { display: flex; align-items: center; gap: 9px; height: 42px; margin-bottom: 10px; padding: 0 12px; border: 1px solid var(--edge); border-radius: 10px; background: #fff; }
+#find-box[hidden] { display: none; }
+#find-box:focus-within { outline: 2px solid var(--accent); outline-offset: 1px; }
+#find-box .icon { flex: none; color: var(--muted); }
+#find { flex: 1; min-width: 0; height: 100%; border: 0; outline: 0; background: none; font: inherit; font-size: 15px; text-overflow: ellipsis; }
 #status-tabs { display: flex; gap: 6px; overflow-x: auto; scrollbar-width: none; }
 #status-tabs button { flex: 1 0 auto; flex-direction: column; align-items: flex-start; gap: 0; height: auto; padding: 8px 12px; border-color: transparent; line-height: 1.25; }
 #status-tabs b { font-size: 20px; font-weight: 750; letter-spacing: -.02em; font-variant-numeric: tabular-nums; }
@@ -284,6 +289,8 @@ dialog input[type="text"] { display: block; width: 100%; height: 42px; margin: 5
   #heading h2 { font-size: 21px; }
   #google-off { margin-left: 14px; margin-right: 14px; }
   #tools button, #tools select, .check { height: 40px; }
+  #find-box { height: 46px; }
+  #find { font-size: 16px; }
   #tools select { width: calc(50% - 4px); }
   #tools #lead-filter { width: 100%; }
   #search-filters { width: 100%; }

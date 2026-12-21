@@ -58,6 +58,7 @@ function readOptions(params) {
     radius: radius || null,
     website: ['yes', 'possible', 'unknown', 'no'].includes(params.get('website')) ? params.get('website') : 'any',
     phone: params.get('phone') === '1',
+    find: text('find', 100),
     category: text('category', 100),
     sort: text('sort', 20),
     page: Math.min(100000, Math.max(1, Math.floor(Number(params.get('page')) || 1))),
@@ -244,7 +245,7 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
       const options = readOptions(params);
       const result = await runSearch(options, PAGE_SIZE, (options.page - 1) * PAGE_SIZE);
       const location = shortLabel(result.place.label);
-      if (options.page === 1 && result.total) {
+      if (options.page === 1 && result.total && !options.find) {
         const search = { q: options.query, where: options.location, radius: options.radius, position: options.at, center: { lat: result.place.lat, lon: result.place.lon }, total: result.total, at: new Date().toISOString() };
         // A failure to remember the search should not hide its results.
         await store.saveSearch([options.query, options.location, options.radius || '', ...(options.at ? ['here'] : [])].join('|').toLowerCase(), search).catch((e) => console.warn('Could not save the search:', e.message));
@@ -257,6 +258,7 @@ export async function createApp({ dataDir = path.join(ROOT, 'data'), mongoUri, l
         correctedTo: result.correctedTo,
         dataRelease: places.index.release.id,
         total: result.total,
+        matching: result.matching,
         withWebsite: result.withWebsite,
         possibleWebsite: result.possibleWebsite,
         unknownWebsite: result.unknownWebsite,

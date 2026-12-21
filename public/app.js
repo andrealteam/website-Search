@@ -137,10 +137,11 @@ function select(business, { scroll = false } = {}) {
 
 /* ---------- Search ---------- */
 
-const FIELDS = ['q', 'where', 'radius', 'website', 'category', 'sort'];
+const FIELDS = ['q', 'where', 'radius', 'find', 'website', 'category', 'sort'];
 
 // "22.586,88.49" while the Where field holds your own position; '' for a typed place.
 let hereAt = '';
+let findTimer;
 function setHere(at) {
   hereAt = at;
   $('locate').classList.toggle('on', Boolean(at));
@@ -166,14 +167,18 @@ function showLoading() {
   $('rows').replaceChildren(...Array.from({ length: 6 }, () => el('li', { className: 'loading' }, el('span'), el('div', {}, el('div', { className: 'bar' }), el('div', { className: 'bar' }), el('div', { className: 'bar' })))));
 }
 
-async function search({ toPage = 1, updateAddress = true } = {}) {
+// typing: keep the list on screen until the new one is there, and do not fill the browser history.
+async function search({ toPage = 1, updateAddress = true, typing = false } = {}) {
+  clearTimeout(findTimer);
   const mine = ++request;
   setView('search');
   const params = currentParams();
   if (toPage > 1) params.set('page', toPage);
-  $('search-button').disabled = true;
-  showLoading();
-  showMessage('Searching…');
+  if (!typing) {
+    $('search-button').disabled = true;
+    showLoading();
+    showMessage('Searching…');
+  }
   const started = Date.now();
   const timer = setInterval(() => {
     const seconds = Math.round((Date.now() - started) / 1000);
@@ -184,7 +189,7 @@ async function search({ toPage = 1, updateAddress = true } = {}) {
     if (mine !== request) return;
     data = result;
     page = result.page;
-    if (updateAddress) history.pushState(null, '', '?' + params);
+    if (updateAddress) history[typing ? 'replaceState' : 'pushState'](null, '', '?' + params);
     renderSearch();
   } catch (error) {
     if (mine !== request) return;
@@ -202,7 +207,13 @@ function renderSearch() {
   const notes = [];
   if (data.correctedTo) notes.push(`Nothing matched “${$('q').value.trim()}”, so these are results for “${data.correctedTo}”.`);
   if (data.limited) notes.push(`This place is large, so only the ${data.radiusKm} km around its centre is searched.`);
-  if (data.total && !data.filtered) notes.push('No businesses match these filters.');
+  const find = $('find').value.trim();
+  const clear = find && data.total && !data.filtered && button('Clear this search', () => {
+    $('find').value = '';
+    $('find').focus();
+    refine();
+  });
+  if (data.total && !data.filtered) notes.push(data.matching || !find ? 'No businesses match these filters.' : `None of the ${number(data.total)} results match “${find}”.`);
   const wider = [2, 5, 10, 25].find((km) => data.radiusKm && km > data.radiusKm);
   const widen = data.total < 5 && wider && button(`Search within ${wider} km`, () => {
     $('radius').value = String(wider);
@@ -210,7 +221,7 @@ function renderSearch() {
   });
   if (widen) notes.push(data.total ? 'Only a few businesses are this close.' : 'Nothing matched this close.');
   else if (!data.total) notes.push('Try a broader term or a larger area.');
-  showMessage(notes.join(' '), false, ...(widen ? [widen] : []));
+  showMessage(notes.join(' '), false, ...[widen, clear].filter(Boolean));
 
   $('toolbar').hidden = !data.total;
   $('heading').hidden = false;
@@ -236,7 +247,7 @@ function renderSearch() {
 function renderCounts() {
   $('google-off').hidden = !(googleOff && view === 'search' && data.unknownWebsite);
   $('heading').querySelector('p').textContent = data.total ? `${number(data.withPhone)} with a phone number` : '';
-  const tabs = [['', 'All', data.total], ['yes', 'Has a website', data.withWebsite], ['possible', 'To confirm', data.possibleWebsite],
+  const tabs = [['', 'All', data.matching], ['yes', 'Has a website', data.withWebsite], ['possible', 'To confirm', data.possibleWebsite],
     ['unknown', 'Not found yet', data.unknownWebsite], ['no', 'No website', data.noWebsite]];
   // Keep the keyboard focus when the counts change while websites are being found.
   const focused = [...$('status-tabs').children].indexOf(document.activeElement);
@@ -264,6 +275,7 @@ function setView(next) {
   $('tab-search').toggleAttribute('aria-current', next === 'search');
   $('tab-leads').toggleAttribute('aria-current', next === 'leads');
   $('search-filters').hidden = next === 'leads';
+  $('find-box').hidden = next === 'leads';
   if (next === 'leads') $('status-tabs').replaceChildren();
   $('lead-filter').hidden = next !== 'leads';
   $('find-all').hidden = next === 'leads';
@@ -769,6 +781,7 @@ function newSearch() {
   // A new search starts without the old category, which may not exist in the new results.
   $('category').value = '';
   $('website').value = '';
+  $('find').value = '';
   closeViewer();
   showMap(false);
   return search();
@@ -784,6 +797,20 @@ function keepSearchTerms() {
   for (const id of ['q', 'where', 'radius']) $(id).value = params.get(id) || '';
   setHere(params.get('at') || '');
 }
+
+// Search inside the results, while typing.
+function refine() {
+  if (view !== 'search' || !data) return;
+  keepSearchTerms();
+  search({ typing: true }).then(() => document.querySelector('main').scrollTo(0, 0));
+}
+$('find').addEventListener('input', () => {
+  clearTimeout(findTimer);
+  findTimer = setTimeout(refine, 300);
+});
+$('find').addEventListener('keydown', (event) => {
+  if (event.key === 'Enter' && !event.isComposing) refine();
+});
 for (const id of ['category', 'sort', 'phone']) {
   $(id).addEventListener('change', () => {
     keepSearchTerms();

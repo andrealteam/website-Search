@@ -26,6 +26,7 @@ If port 8765 is taken, set another one with the `PORT` environment variable.
 | Leads | Set a status or note on any result to save it. The Leads tab lists, filters and exports them. |
 | Map | Numbered pins match the list. |
 | Test websites | Visits each website in the list and reports which ones no longer work. |
+| Search in results | Type part of a name, type, street, PIN code or phone number above the list. It searches all pages, and the counts and exports follow it. |
 | Also | Category filter, radius, sorting, recent searches, and searches you can bookmark. |
 
 ## How websites are found
